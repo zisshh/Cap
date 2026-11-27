@@ -65,14 +65,14 @@ fn local_file(error: std::io::Error) -> DriveError {
     DriveError::LocalFile(error.to_string())
 }
 
-fn ms_since_epoch(time: SystemTime) -> i64 {
+pub(crate) fn ms_since_epoch(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
 }
 
-fn source_name(file: &Path, dir: &Path) -> String {
+pub(crate) fn source_name(file: &Path, dir: &Path) -> String {
     file.strip_prefix(dir)
         .unwrap_or(file)
         .to_string_lossy()

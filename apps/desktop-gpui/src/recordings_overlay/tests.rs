@@ -694,3 +694,355 @@ fn a_second_drive_share_says_it_is_already_uploading() {
     );
     assert_eq!(failure_message(ActionKind::Share, message.clone()), message);
 }
+
+#[test]
+fn the_share_button_reads_save_to_drive_on_the_drive_route() {
+    use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+    use MediaKind::{Recording, Screenshot};
+
+    let save = tr::gdrive::save_to_drive();
+    let create = tr::recordings_overlay::create_link();
+    let copy = tr::recordings_overlay::copy_link();
+    assert_eq!(share_label(Recording, GoogleDrive, false, false), save);
+    assert_eq!(share_label(Recording, GoogleDrive, false, true), save);
+    assert_eq!(share_label(Recording, GoogleDrive, true, true), save);
+    assert_eq!(share_label(Recording, GoogleDrive, true, false), copy);
+    assert_eq!(share_label(Recording, Cap, false, false), create);
+    assert_eq!(share_label(Recording, Cap, false, true), create);
+    assert_eq!(share_label(Recording, Cap, true, true), copy);
+    assert_eq!(share_label(Screenshot, GoogleDrive, false, true), create);
+    assert_eq!(share_label(Screenshot, GoogleDrive, true, true), copy);
+}
+
+#[test]
+fn drive_share_titles_say_google_drive_and_cap_keeps_its_titles() {
+    use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+    use MediaKind::{Recording, Screenshot};
+
+    let uploading = ActionState::Busy(ActionKind::Share, Stage::Uploading(0.5));
+    let rendering = ActionState::Busy(
+        ActionKind::Share,
+        Stage::Rendering {
+            rendered: 1,
+            total: 2,
+        },
+    );
+    let done = ActionState::Done(ActionKind::Share);
+    let copied = ActionState::Done(ActionKind::Copy);
+    assert_eq!(
+        uploading.title_for(Recording, GoogleDrive),
+        Some(tr::gdrive::saving_to_drive())
+    );
+    assert_eq!(
+        done.title_for(Recording, GoogleDrive),
+        Some(tr::gdrive::saved_link_copied())
+    );
+    assert_eq!(
+        rendering.title_for(Recording, GoogleDrive),
+        rendering.title(Recording)
+    );
+    assert_eq!(
+        copied.title_for(Recording, GoogleDrive),
+        copied.title(Recording)
+    );
+    assert_eq!(ActionState::Idle.title_for(Recording, GoogleDrive), None);
+    for state in [&uploading, &rendering, &done, &copied] {
+        assert_eq!(state.title_for(Recording, Cap), state.title(Recording));
+        assert_eq!(
+            state.title_for(Screenshot, GoogleDrive),
+            state.title(Screenshot)
+        );
+    }
+}
+
+#[test]
+fn the_setting_skips_reusing_a_drive_link_so_the_check_sees_the_upload() {
+    use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+
+    assert!(reuse_existing_link(Cap, false));
+    assert!(reuse_existing_link(Cap, true));
+    assert!(reuse_existing_link(GoogleDrive, false));
+    assert!(!reuse_existing_link(GoogleDrive, true));
+}
+
+#[test]
+fn a_cleanup_result_becomes_the_card_note() {
+    use crate::gdrive::cleanup::{Cleanup, Kept};
+
+    assert_eq!(
+        cleanup_card(&Cleanup::Trashed),
+        CardCleanup {
+            note: Some(tr::gdrive::trashed_card().to_string()),
+            remove: true,
+        }
+    );
+    let nothing = CardCleanup {
+        note: None,
+        remove: false,
+    };
+    assert_eq!(cleanup_card(&Cleanup::Gone), nothing);
+    assert_eq!(cleanup_card(&Cleanup::Off), nothing);
+    assert_eq!(cleanup_card(&Cleanup::Kept(Kept::Cancelled)), nothing);
+    assert_eq!(
+        cleanup_card(&Cleanup::Kept(Kept::InUse)),
+        CardCleanup {
+            note: Some(tr::gdrive::kept_in_use().to_string()),
+            remove: false,
+        }
+    );
+    let trashed = tr::gdrive::trashed_card();
+    assert_eq!(
+        card_visible(&ActionState::Done(ActionKind::Share), Some(trashed)),
+        Some(FAILURE_VISIBLE)
+    );
+}
+
+#[gpui::test]
+fn a_trashed_card_goes_when_its_time_ends_and_a_gone_one_stays(cx: &mut TestAppContext) {
+    use crate::gdrive::cleanup::Cleanup;
+
+    let dir = tempfile::tempdir().unwrap();
+    let trashed = bundle(&dir, "trashed");
+    let gone = bundle(&dir, "gone");
+    let overlay = cx.new(|_| Overlay::default());
+    let (trashed_id, gone_id) = overlay.update(cx, |overlay, cx| {
+        overlay.add(trashed.clone(), MediaKind::Recording, cx);
+        let trashed_id = overlay.entries[0].id;
+        overlay.add(gone.clone(), MediaKind::Recording, cx);
+        let gone_id = overlay.entries[0].id;
+        overlay.apply_cleanup(trashed_id, &Cleanup::Trashed);
+        overlay.apply_cleanup(gone_id, &Cleanup::Gone);
+        overlay.set_state(trashed_id, ActionState::Done(ActionKind::Share), cx);
+        overlay.set_state(gone_id, ActionState::Done(ActionKind::Share), cx);
+        (trashed_id, gone_id)
+    });
+    overlay.read_with(cx, |overlay, _| {
+        assert_eq!(
+            overlay.entry(trashed_id).unwrap().share_note.as_deref(),
+            Some(tr::gdrive::trashed_card())
+        );
+        assert_eq!(overlay.entry(gone_id).unwrap().share_note, None);
+    });
+    cx.executor().advance_clock(DONE_VISIBLE + DONE_VISIBLE / 2);
+    assert_eq!(paths(&overlay, cx), vec![gone.clone(), trashed.clone()]);
+    cx.executor().advance_clock(FAILURE_VISIBLE);
+    assert_eq!(paths(&overlay, cx), vec![gone]);
+    overlay.read_with(cx, |overlay, _| {
+        assert_eq!(overlay.entry(gone_id).unwrap().state, ActionState::Idle);
+    });
+}
+
+#[test]
+fn only_a_move_refreshes_the_library_lists() {
+    use crate::gdrive::cleanup::{Cleanup, Kept};
+
+    assert!(library_changed(&Cleanup::Trashed));
+    for result in [
+        Cleanup::Off,
+        Cleanup::Gone,
+        Cleanup::Kept(Kept::EditedAfterSave),
+        Cleanup::Kept(Kept::Cancelled),
+    ] {
+        assert!(!library_changed(&result), "{result:?}");
+    }
+}
+
+#[test]
+fn a_card_being_checked_says_so_instead_of_a_finished_upload() {
+    use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+
+    let checking = ActionState::Busy(ActionKind::Share, Stage::Checking);
+    assert_eq!(
+        checking.title_for(MediaKind::Recording, GoogleDrive),
+        Some(tr::gdrive::checking())
+    );
+    assert_eq!(checking.message(MediaKind::Recording), None);
+    let uploaded = ActionState::Busy(ActionKind::Share, Stage::Uploading(1.));
+    assert_eq!(
+        uploaded.title_for(MediaKind::Recording, GoogleDrive),
+        Some(tr::gdrive::saving_to_drive())
+    );
+    assert_eq!(
+        uploaded.title_for(MediaKind::Recording, Cap),
+        Some(tr::recordings_overlay::progress::creating_link())
+    );
+    assert_eq!(
+        uploaded.message(MediaKind::Recording).as_deref(),
+        Some("100%")
+    );
+}
+
+#[test]
+fn a_kept_note_never_replaces_the_private_link_note() {
+    use crate::gdrive::cleanup::{Cleanup, Kept, kept_message};
+
+    let private = Some(tr::gdrive::private_link().to_string());
+    for kept in [Kept::Private, Kept::InUse, Kept::Cancelled] {
+        assert_eq!(
+            card_note(private.clone(), &Cleanup::Kept(kept.clone())),
+            private,
+            "{kept:?}"
+        );
+        assert_eq!(
+            card_note(None, &Cleanup::Kept(kept.clone())),
+            kept_message(&kept)
+        );
+    }
+    assert_eq!(
+        card_note(private.clone(), &Cleanup::Trashed).as_deref(),
+        Some(tr::gdrive::trashed_card())
+    );
+    assert_eq!(card_note(private.clone(), &Cleanup::Gone), private);
+    assert_eq!(card_note(None, &Cleanup::Off), None);
+}
+
+#[test]
+fn only_a_drive_save_asks_for_the_move_and_it_carries_the_cards_cancel_flag() {
+    use crate::gdrive::LinkVisibility::Public;
+
+    let file = PathBuf::from("/recordings/a.cap/output/result.mp4");
+    let failed: Result<crate::gdrive::DriveShare, String> = Err("offline".into());
+    assert!(saved_to_drive(&failed, file.clone()).is_none());
+    let saved = || saved_to_drive(&Ok::<_, String>(drive_share(Public)), file.clone());
+    assert!(saved().is_some());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let project = PathBuf::from("/recordings/a.cap");
+    assert!(drive_cleanup_request(project.clone(), None, || true, &cancel).is_none());
+    let mut asked = false;
+    assert!(
+        drive_cleanup_request(
+            project.clone(),
+            None,
+            || {
+                asked = true;
+                true
+            },
+            &cancel
+        )
+        .is_none()
+    );
+    assert!(!asked, "a Cap share must not even read the setting");
+    assert!(drive_cleanup_request(project.clone(), saved(), || false, &cancel).is_none());
+
+    let request = drive_cleanup_request(project.clone(), saved(), || true, &cancel).unwrap();
+    assert_eq!(request.project_dir, project);
+    assert_eq!(request.file, file);
+    assert_eq!(request.share, drive_share(Public));
+    assert!(request.editor.is_none());
+    assert!(Arc::ptr_eq(&request.cancel, &cancel));
+}
+
+#[test]
+fn the_share_task_moves_only_through_the_drive_request_with_the_cards_flag() {
+    let source = include_str!("../recordings_overlay.rs");
+    let start = source.find("    fn share(&mut self").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    assert!(body.contains("let cancel = self.cancel_flag(id);"));
+    let packed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        packed
+            .contains("drive_cleanup_request(project_dir,saved,cleanup::trash_after_save,&cancel")
+    );
+    assert_eq!(body.matches("cleanup::trash_saved(").count(), 1);
+    assert!(body.contains("if library_changed(&outcome)"));
+    let order = [
+        "Ok(ShareOutcome::Link(link, note))",
+        "drive_cleanup_request(",
+        "Stage::Checking",
+        "cleanup::trash_saved(request, &cleanup::CleanupEnv::live())",
+        "overlay.apply_cleanup(id, &outcome)",
+        "finish(&this, id, ActionKind::Share, result, &cancel, cx)",
+    ];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|step| {
+            body.find(step)
+                .unwrap_or_else(|| panic!("share must contain {step}"))
+        })
+        .collect();
+    assert!(
+        at.windows(2).all(|pair| pair[0] < pair[1]),
+        "the move uses the request built from the saved link, before the card finishes: {at:?}"
+    );
+}
+
+#[test]
+fn a_render_saved_from_the_card_into_its_own_folder_is_a_copy_inside() {
+    use crate::gdrive::LinkVisibility::Public;
+    use crate::gdrive::cleanup::{self, Kept};
+
+    let arm = |project: &Path| {
+        cleanup::arm(
+            project,
+            drive_share(Public),
+            project.join("output/result.mp4"),
+            cleanup::edit_fingerprint(project).unwrap(),
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let project = bundle(&dir, "saved");
+    let outside = dir.path().join("copy.mp4");
+    for (kind, saved_to, result) in [
+        (MediaKind::Recording, outside.clone(), Ok(())),
+        (
+            MediaKind::Recording,
+            project.join("copy.mp4"),
+            Err("render failed".to_string()),
+        ),
+        (MediaKind::Screenshot, project.join("copy.png"), Ok(())),
+    ] {
+        cleanup::forget_session(&project);
+        record_saved_copy(kind, &project, &saved_to, &result);
+        assert_eq!(arm(&project), Ok(()), "{}", saved_to.display());
+    }
+
+    cleanup::forget_session(&project);
+    record_saved_copy(
+        MediaKind::Recording,
+        &project,
+        &project.join("copy.mp4"),
+        &Ok(()),
+    );
+    assert_eq!(arm(&project), Err(Kept::CopySavedInside));
+    cleanup::forget_session(&project);
+}
+
+#[test]
+fn the_cards_save_records_its_copy_after_the_render_and_before_it_finishes() {
+    let source = include_str!("../recordings_overlay.rs");
+    let start = source.find("    fn save_to(&mut self").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let render = body.find("render_for_project(").expect("render");
+    let record = body
+        .find("record_saved_copy(kind, &project, &saved_to, &result)")
+        .expect("the card's save must record where its copy went");
+    let finish = body
+        .find("finish(&this, id, ActionKind::Save, result")
+        .expect("finish");
+    assert!(render < record && record < finish);
+}
+
+#[gpui::test]
+fn a_trashed_card_offers_nothing_and_cannot_start_again(cx: &mut TestAppContext) {
+    use crate::gdrive::cleanup::Cleanup;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = bundle(&dir, "moved");
+    let overlay = cx.new(|_| Overlay::default());
+    let id = overlay.update(cx, |overlay, cx| {
+        overlay.add(path.clone(), MediaKind::Recording, cx);
+        let id = overlay.entries[0].id;
+        overlay.apply_cleanup(id, &Cleanup::Trashed);
+        overlay.set_state(id, ActionState::Done(ActionKind::Share), cx);
+        id
+    });
+    assert!(path.exists());
+    let started = overlay.update(cx, |overlay, cx| {
+        overlay.begin(id, ActionKind::Share, Stage::Uploading(0.), cx)
+    });
+    assert!(!started);
+    assert!(paths(&overlay, cx).is_empty());
+}

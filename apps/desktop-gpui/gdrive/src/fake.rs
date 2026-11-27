@@ -31,6 +31,32 @@ pub enum Fault {
     Unauthorized,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Misreport {
+    Size(u64),
+    Checksum(&'static str),
+    NoChecksum,
+    NoChecksumFor(u32),
+    NoSize,
+}
+
+impl Misreport {
+    fn apply(&self, full: &mut Value) {
+        match self {
+            Self::Size(size) => full["size"] = Value::String(size.to_string()),
+            Self::Checksum(checksum) => full["md5Checksum"] = Value::String((*checksum).into()),
+            Self::NoChecksum | Self::NoChecksumFor(_) => drop_field(full, "md5Checksum"),
+            Self::NoSize => drop_field(full, "size"),
+        }
+    }
+}
+
+fn drop_field(full: &mut Value, key: &str) {
+    if let Some(map) = full.as_object_mut() {
+        map.remove(key);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FakeFile {
     pub id: String,
@@ -123,6 +149,8 @@ struct FakeState {
     sessions_started: usize,
     revoked: Vec<String>,
     requests: Vec<FakeRequest>,
+    misreports: BTreeMap<String, Misreport>,
+    on_record_read: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Shared {
@@ -227,6 +255,31 @@ impl FakeGoogle {
         }
     }
 
+    pub fn misreport(&self, file_id: &str, misreport: Misreport) {
+        self.shared
+            .state()
+            .misreports
+            .insert(file_id.to_string(), misreport);
+    }
+
+    pub fn remove_file(&self, file_id: &str) {
+        self.shared.state().files.retain(|f| f.id != file_id);
+    }
+
+    pub fn on_record_read(&self, hook: impl FnOnce() + Send + 'static) {
+        self.shared.state().on_record_read = Some(Box::new(hook));
+    }
+
+    pub fn record_reads(&self, file_id: &str) -> usize {
+        let path = ["/drive/v3/files/", file_id].concat();
+        self.shared
+            .state()
+            .requests
+            .iter()
+            .filter(|r| r.method == "GET" && r.path() == path && asks_checksum(r))
+            .count()
+    }
+
     pub fn completed(&self) -> tokio::sync::watch::Receiver<usize> {
         self.shared.completed.subscribe()
     }
@@ -275,7 +328,13 @@ fn route_of(request: &FakeRequest) -> Route {
     }
 }
 
-fn applies(fault: &Fault, route: &Route) -> bool {
+fn asks_checksum(request: &FakeRequest) -> bool {
+    request
+        .query("fields")
+        .is_some_and(|fields| fields.split(',').any(|f| f.trim() == "md5Checksum"))
+}
+
+fn applies(fault: &Fault, route: &Route, request: &FakeRequest) -> bool {
     match fault {
         Fault::DropConnectionAfter { .. }
         | Fault::AcceptOnly { .. }
@@ -285,7 +344,11 @@ fn applies(fault: &Fault, route: &Route) -> bool {
         Fault::StatusQueryGone | Fault::StatusQueryStatus { .. } => {
             matches!(route, Route::SessionQuery(_))
         }
-        Fault::InitStatus { .. } | Fault::Unauthorized => matches!(route, Route::Init),
+        Fault::InitStatus { .. } => matches!(route, Route::Init),
+        Fault::Unauthorized => {
+            matches!(route, Route::Init)
+                || (matches!(route, Route::GetFile(_)) && asks_checksum(request))
+        }
         Fault::PermissionStatus { .. } => matches!(route, Route::Permissions(_)),
         Fault::ApiStatus { .. } => matches!(
             route,
@@ -469,7 +532,10 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         .unwrap_or(0);
     let fault = {
         let mut state = shared.state();
-        let position = state.faults.iter().position(|f| applies(f, &route));
+        let position = state
+            .faults
+            .iter()
+            .position(|f| applies(f, &route, &request));
         position.and_then(|i| state.faults.remove(i))
     };
     let session_route = matches!(route, Route::SessionChunk(_) | Route::SessionQuery(_));
@@ -526,7 +592,11 @@ fn text_map(value: &Value) -> BTreeMap<String, String> {
 }
 
 fn file_json(file: &FakeFile, fields: Option<&str>) -> Value {
-    let full = json!({
+    select(full_json(file), fields)
+}
+
+fn full_json(file: &FakeFile) -> Value {
+    let mut full = json!({
         "id": file.id,
         "name": file.name,
         "mimeType": file.mime_type,
@@ -536,6 +606,13 @@ fn file_json(file: &FakeFile, fields: Option<&str>) -> Value {
         "trashed": file.trashed,
         "size": file.bytes.len().to_string(),
     });
+    if file.mime_type != FOLDER_MIME {
+        full["md5Checksum"] = Value::String(crate::verify::md5_hex(&file.bytes));
+    }
+    full
+}
+
+fn select(full: Value, fields: Option<&str>) -> Value {
     let wanted: Vec<&str> = fields.map_or(vec!["id", "name", "mimeType"], |fields| {
         fields.split(',').map(str::trim).collect()
     });
@@ -574,6 +651,36 @@ impl FakeState {
 
     fn file(&self, id: &str) -> Option<&FakeFile> {
         self.files.iter().find(|file| file.id == id)
+    }
+
+    fn take_misreport(&mut self, id: &str) -> Option<Misreport> {
+        match self.misreports.get_mut(id)? {
+            Misreport::NoChecksumFor(0) => None,
+            Misreport::NoChecksumFor(left) => {
+                *left -= 1;
+                Some(Misreport::NoChecksum)
+            }
+            other => Some(other.clone()),
+        }
+    }
+
+    fn get_file(&mut self, id: &str, request: &FakeRequest) -> Reply {
+        let misreport = if asks_checksum(request) {
+            if let Some(hook) = self.on_record_read.take() {
+                hook();
+            }
+            self.take_misreport(id)
+        } else {
+            None
+        };
+        let Some(file) = self.file(id) else {
+            return Reply::google_error(404, "notFound");
+        };
+        let mut full = full_json(file);
+        if let Some(misreport) = misreport {
+            misreport.apply(&mut full);
+        }
+        Reply::json(200, select(full, request.query("fields").as_deref()))
     }
 
     fn keep(&mut self, n: usize, request: &FakeRequest, body: &[u8], limit: usize) {
@@ -647,10 +754,7 @@ impl FakeState {
             ),
             Route::ListFiles => self.list(request),
             Route::CreateFile => self.create(request, body),
-            Route::GetFile(id) => match self.file(id) {
-                Some(file) => Reply::json(200, file_json(file, request.query("fields").as_deref())),
-                None => Reply::google_error(404, "notFound"),
-            },
+            Route::GetFile(id) => self.get_file(id, request),
             Route::Permissions(id) => self.permit(id, body),
             Route::Init => self.init(base, request, body),
             Route::SessionQuery(n) => return self.status(*n),

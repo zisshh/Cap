@@ -1,4 +1,5 @@
 pub(crate) mod account;
+pub(crate) mod cleanup;
 pub(crate) mod instant;
 #[cfg(all(test, target_os = "macos"))]
 mod real_app_tests;

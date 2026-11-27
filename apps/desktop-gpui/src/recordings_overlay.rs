@@ -29,7 +29,11 @@ use gpui::{
 };
 
 use crate::{
-    gdrive::{DriveError, LinkRoute, ShareFailure, ShareProvider, link_route},
+    gdrive::{
+        DriveError, LinkRoute, ShareFailure, ShareProvider,
+        cleanup::{self, Cleanup},
+        link_route,
+    },
     i18n::tr,
     platform,
     theme::{LocaleFont as _, Theme},
@@ -75,6 +79,7 @@ pub enum Stage {
     Copying,
     Saving,
     Uploading(f32),
+    Checking,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +109,7 @@ impl ActionState {
             Self::Busy(_, Stage::ChoosingLocation) => 0.,
             Self::Busy(_, Stage::Copying | Stage::Saving) => 0.5,
             Self::Busy(_, Stage::Uploading(progress)) => progress.clamp(0., 1.),
+            Self::Busy(_, Stage::Checking) => 1.,
         }
     }
 
@@ -144,9 +150,82 @@ impl ActionState {
                 .to_string(),
             ),
             Self::Failed(_, message) => Some(crate::i18n::messages::localize(message)),
+            Self::Busy(_, Stage::Checking) => None,
             _ => Some(format!("{}%", (self.progress() * 100.).floor() as u32)),
         }
     }
+}
+
+impl ActionState {
+    pub fn title_for(&self, kind: MediaKind, provider: ShareProvider) -> Option<&'static str> {
+        if share_provider_for(kind, provider) != ShareProvider::GoogleDrive {
+            return self.title(kind);
+        }
+        match self {
+            Self::Busy(ActionKind::Share, Stage::Rendering { .. } | Stage::ChoosingLocation) => {
+                self.title(kind)
+            }
+            Self::Busy(ActionKind::Share, Stage::Checking) => Some(tr::gdrive::checking()),
+            Self::Busy(ActionKind::Share, _) => Some(tr::gdrive::saving_to_drive()),
+            Self::Done(ActionKind::Share) => Some(tr::gdrive::saved_link_copied()),
+            _ => self.title(kind),
+        }
+    }
+}
+
+pub fn share_label(
+    kind: MediaKind,
+    chosen: ShareProvider,
+    has_link: bool,
+    trash_after_save: bool,
+) -> &'static str {
+    let drive = share_provider_for(kind, chosen) == ShareProvider::GoogleDrive;
+    if drive && (trash_after_save || !has_link) {
+        tr::gdrive::save_to_drive()
+    } else if has_link {
+        tr::recordings_overlay::copy_link()
+    } else {
+        tr::recordings_overlay::create_link()
+    }
+}
+
+pub fn reuse_existing_link(provider: ShareProvider, trash_after_save: bool) -> bool {
+    !(provider == ShareProvider::GoogleDrive && trash_after_save)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardCleanup {
+    pub note: Option<String>,
+    pub remove: bool,
+}
+
+pub fn cleanup_card(result: &Cleanup) -> CardCleanup {
+    match result {
+        Cleanup::Trashed => CardCleanup {
+            note: Some(tr::gdrive::trashed_card().to_string()),
+            remove: true,
+        },
+        Cleanup::Off | Cleanup::Gone => CardCleanup {
+            note: None,
+            remove: false,
+        },
+        Cleanup::Kept(kept) => CardCleanup {
+            note: cleanup::kept_message(kept),
+            remove: false,
+        },
+    }
+}
+
+pub fn card_note(current: Option<String>, result: &Cleanup) -> Option<String> {
+    let note = cleanup_card(result).note;
+    match result {
+        Cleanup::Kept(_) if current.is_some() => current,
+        _ => note.or(current),
+    }
+}
+
+pub fn library_changed(result: &Cleanup) -> bool {
+    *result == Cleanup::Trashed
 }
 
 pub fn share_provider_for(kind: MediaKind, chosen: ShareProvider) -> ShareProvider {
@@ -276,6 +355,7 @@ struct Entry {
     details: Option<Details>,
     shared: bool,
     share_note: Option<String>,
+    trashed: bool,
     /// Sound only: no thumbnail, and no share link, since links play video.
     audio_only: bool,
     state: ActionState,
@@ -767,6 +847,7 @@ impl Overlay {
                 details: None,
                 shared,
                 share_note: None,
+                trashed: false,
                 audio_only,
                 state: ActionState::Idle,
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -824,7 +905,11 @@ impl Overlay {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(delay).await;
                 this.update(cx, |overlay, cx| {
-                    if let Some(entry) = overlay.entry_mut(id)
+                    if overlay.entry(id).is_some_and(|entry| {
+                        entry.trashed && matches!(entry.state, ActionState::Done(_))
+                    }) {
+                        overlay.remove(id, cx);
+                    } else if let Some(entry) = overlay.entry_mut(id)
                         && matches!(entry.state, ActionState::Done(_) | ActionState::Failed(..))
                     {
                         entry.state = ActionState::Idle;
@@ -845,14 +930,22 @@ impl Overlay {
         if entry.state.is_busy() {
             return false;
         }
-        if !entry.path.exists() {
+        if entry.trashed || !entry.path.exists() {
             self.remove(id, cx);
             return false;
         }
         entry.cancel = Arc::new(AtomicBool::new(false));
         entry.share_note = None;
+        entry.trashed = false;
         self.set_state(id, ActionState::Busy(kind, stage), cx);
         true
+    }
+
+    fn apply_cleanup(&mut self, id: u64, result: &Cleanup) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.share_note = card_note(entry.share_note.take(), result);
+            entry.trashed = cleanup_card(result).remove;
+        }
     }
 
     fn cancel_flag(&self, id: u64) -> Arc<AtomicBool> {
@@ -931,7 +1024,9 @@ impl Overlay {
         };
         let kind = entry.kind;
         let path = entry.path.clone();
+        let project = entry.bundle();
         let cancel = entry.cancel.clone();
+        let saved_to = destination.clone();
         let stage = match kind {
             MediaKind::Recording => Stage::Rendering {
                 rendered: 0,
@@ -963,6 +1058,7 @@ impl Overlay {
                         .await
                 }
             };
+            record_saved_copy(kind, &project, &saved_to, &result);
             finish(&this, id, ActionKind::Save, result, &cancel, cx);
         });
         self.store_task(id, task);
@@ -978,8 +1074,9 @@ impl Overlay {
         let duration = entry.details.and_then(|details| details.duration_secs);
 
         let provider = share_provider_for(kind, crate::gdrive::share_provider());
-        let existing = RecordingMeta::load_for_project(&bundle)
-            .ok()
+        let existing = reuse_existing_link(provider, cleanup::trash_after_save())
+            .then(|| RecordingMeta::load_for_project(&bundle).ok())
+            .flatten()
             .and_then(|meta| reusable_link(meta.sharing.as_ref(), provider));
         if let Some(link) = existing {
             if !self.begin(id, ActionKind::Share, Stage::Uploading(1.), cx) {
@@ -1073,11 +1170,17 @@ impl Overlay {
         let organization_id = share_organization(saved.as_deref(), &organizations);
         let cancel = self.cancel_flag(id);
         let task = cx.spawn(async move |this, cx| {
-            let result = match kind {
+            let project_dir = path.clone();
+            let (result, saved) = match kind {
                 MediaKind::Recording => {
-                    share_recording(&this, id, path, organization_id, route, &cancel, cx).await
+                    match share_recording(&this, id, path, organization_id, route, &cancel, cx)
+                        .await
+                    {
+                        Ok((outcome, saved)) => (Ok(outcome), saved),
+                        Err(error) => (Err(error), None),
+                    }
                 }
-                MediaKind::Screenshot => share_screenshot(path, bundle, cx).await,
+                MediaKind::Screenshot => (share_screenshot(path, bundle, cx).await, None),
             };
             let result = match result {
                 Ok(ShareOutcome::Link(link, note)) => {
@@ -1090,6 +1193,30 @@ impl Overlay {
                         }
                     })
                     .ok();
+                    if let Some(request) = drive_cleanup_request(
+                        project_dir,
+                        saved,
+                        cleanup::trash_after_save,
+                        &cancel,
+                    ) {
+                        update_stage(&this, id, ActionKind::Share, Stage::Checking, cx);
+                        let outcome = gpui_tokio::Tokio::spawn(cx, async move {
+                            cleanup::trash_saved(request, &cleanup::CleanupEnv::live()).await
+                        })
+                        .await;
+                        match outcome {
+                            Ok(outcome) => {
+                                this.update(cx, |overlay, _| overlay.apply_cleanup(id, &outcome))
+                                    .ok();
+                                if library_changed(&outcome) {
+                                    cx.update(crate::app_windows::refresh_library_after_delete);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Save to Drive cleanup task failed")
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 Ok(ShareOutcome::SignIn) => {
@@ -1116,12 +1243,54 @@ impl Overlay {
     }
 }
 
+fn record_saved_copy(
+    kind: MediaKind,
+    project: &Path,
+    saved_to: &Path,
+    result: &Result<(), String>,
+) {
+    if matches!(kind, MediaKind::Recording) && result.is_ok() {
+        cleanup::note_local_save(project, saved_to);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum ShareOutcome {
     Link(String, Option<String>),
     SignIn,
     Upgrade,
     ConnectDrive,
+}
+
+struct SavedToDrive {
+    share: crate::gdrive::DriveShare,
+    file: PathBuf,
+}
+
+fn saved_to_drive<E>(
+    result: &Result<crate::gdrive::DriveShare, E>,
+    file: PathBuf,
+) -> Option<SavedToDrive> {
+    result.as_ref().ok().map(|share| SavedToDrive {
+        share: share.clone(),
+        file,
+    })
+}
+
+fn drive_cleanup_request(
+    project_dir: PathBuf,
+    saved: Option<SavedToDrive>,
+    setting: impl FnOnce() -> bool,
+    cancel: &Arc<AtomicBool>,
+) -> Option<cleanup::SavedShare> {
+    let saved = saved?;
+    setting().then(|| cleanup::SavedShare {
+        project_dir,
+        file: saved.file,
+        share: saved.share,
+        editor: None,
+        cancel: cancel.clone(),
+    })
 }
 
 enum ShareUpload {
@@ -1373,9 +1542,10 @@ async fn share_recording(
     route: LinkRoute,
     cancel: &Arc<AtomicBool>,
     cx: &mut AsyncApp,
-) -> Result<ShareOutcome, String> {
+) -> Result<(ShareOutcome, Option<SavedToDrive>), String> {
     let output =
         render_for_project(this, id, ActionKind::Share, &project_path, None, cancel, cx).await?;
+    let uploaded = output.clone();
     update_stage(this, id, ActionKind::Share, Stage::Uploading(0.), cx);
     let (progress_tx, progress_rx) = flume::unbounded::<f64>();
     let upload_cancel = cancel.clone();
@@ -1429,16 +1599,19 @@ async fn share_recording(
     }
     match upload.await {
         Ok(ShareUpload::Cap(Ok(crate::upload::UploadResult::Success(link)))) => {
-            Ok(ShareOutcome::Link(link, None))
+            Ok((ShareOutcome::Link(link, None), None))
         }
         Ok(ShareUpload::Cap(Ok(crate::upload::UploadResult::NotAuthenticated))) => {
-            Ok(ShareOutcome::SignIn)
+            Ok((ShareOutcome::SignIn, None))
         }
         Ok(ShareUpload::Cap(Ok(crate::upload::UploadResult::UpgradeRequired))) => {
-            Ok(ShareOutcome::Upgrade)
+            Ok((ShareOutcome::Upgrade, None))
         }
         Ok(ShareUpload::Cap(Err(error))) => Err(error),
-        Ok(ShareUpload::Drive(result)) => drive_outcome(result),
+        Ok(ShareUpload::Drive(result)) => {
+            let saved = saved_to_drive(&result, uploaded);
+            drive_outcome(result).map(|outcome| (outcome, saved))
+        }
         Err(error) => Err(format!("Upload task failed: {error}")),
     }
 }
@@ -1637,7 +1810,8 @@ impl OverlayView {
         let id = entry.id;
         let group: SharedString = format!("recordings-overlay-card-{id}").into();
         let busy = entry.state.is_busy();
-        let status = entry.state.title(entry.kind).map(|title| {
+        let provider = crate::gdrive::share_provider();
+        let status = entry.state.title_for(entry.kind, provider).map(|title| {
             (
                 title,
                 card_message(&entry.state, entry.kind, entry.share_note.as_deref()),
@@ -1731,11 +1905,7 @@ impl OverlayView {
                     self.action_button(
                         ("overlay-share", id),
                         "icons/upload-arrow.svg",
-                        if has_link {
-                            tr::recordings_overlay::copy_link()
-                        } else {
-                            tr::recordings_overlay::create_link()
-                        },
+                        share_label(entry.kind, provider, has_link, cleanup::trash_after_save()),
                         cx.listener(move |this, _, _, cx| this.share(id, cx)),
                     ),
                 ))
@@ -1781,7 +1951,7 @@ impl OverlayView {
             .shadow_md()
             .child(thumbnail)
             .when_some(details, |this, details| this.child(details))
-            .child(actions)
+            .when(!entry.trashed, |this| this.child(actions))
             .when_some(status, |this, (title, message, progress, state)| {
                 this.child(self.status_panel(id, title, message, progress, &state, cx))
                     .child(
@@ -1894,6 +2064,7 @@ impl OverlayView {
     ) -> AnyElement {
         let theme = self.theme;
         let failed = matches!(state, ActionState::Failed(..));
+        let checking = matches!(state, ActionState::Busy(_, Stage::Checking));
         let retry = match state {
             ActionState::Failed(kind, _) => Some(*kind),
             _ => None,
@@ -1918,7 +2089,7 @@ impl OverlayView {
                     .text_center()
                     .child(title),
             )
-            .when(!failed, |this| {
+            .when(!failed && !checking, |this| {
                 this.child(
                     div()
                         .mt(px(12.))

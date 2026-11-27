@@ -869,22 +869,56 @@ pub fn ensure_not_open_in_editor(path: &Path) -> Result<(), String> {
 /// while it is held, so a delete that waits (on an upload to cancel, on a
 /// thumbnail still being written) cannot pull the folder from under an editor
 /// that opened in the meantime.
-pub struct ProjectBeingDeleted(u64);
+pub struct ProjectBeingDeleted {
+    held: u64,
+    exclusive: Option<u64>,
+}
+
+static EXCLUSIVE_PROJECTS: HeldProjects = HeldProjects::new();
 
 impl ProjectBeingDeleted {
     pub fn begin(path: &Path) -> Result<Self, String> {
         let _claim = editor_or_delete();
         ensure_not_open_in_editor(path)?;
+        if EXCLUSIVE_PROJECTS.holds_resolved(path) {
+            return Err(tr::dialog::delete_recording::already_deleting().to_string());
+        }
         let resolved = path.canonicalize();
-        Ok(Self(
-            DELETING_PROJECTS.hold(resolved.as_deref().unwrap_or(path)),
-        ))
+        Ok(Self {
+            held: DELETING_PROJECTS.hold(resolved.as_deref().unwrap_or(path)),
+            exclusive: None,
+        })
     }
+
+    pub(crate) fn begin_exclusive(path: &Path) -> Result<Self, HeldBy> {
+        let _claim = editor_or_delete();
+        if EDITOR_PROJECTS.holds_resolved(path) {
+            return Err(HeldBy::Editor);
+        }
+        if DELETING_PROJECTS.holds_resolved(path) {
+            return Err(HeldBy::Deleter);
+        }
+        let resolved = path.canonicalize();
+        let key = resolved.as_deref().unwrap_or(path);
+        Ok(Self {
+            held: DELETING_PROJECTS.hold(key),
+            exclusive: Some(EXCLUSIVE_PROJECTS.hold(key)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldBy {
+    Editor,
+    Deleter,
 }
 
 impl Drop for ProjectBeingDeleted {
     fn drop(&mut self) {
-        DELETING_PROJECTS.release(self.0);
+        if let Some(exclusive) = self.exclusive {
+            EXCLUSIVE_PROJECTS.release(exclusive);
+        }
+        DELETING_PROJECTS.release(self.held);
     }
 }
 
@@ -897,14 +931,36 @@ pub fn is_being_deleted(path: &Path) -> bool {
 /// editor paths whose canonical form has a `\\?\` prefix. A missing strict child
 /// of an allowed root remains a no-op success.
 pub fn delete_recording_directory_in(dirs: &[PathBuf], path: &Path) -> Result<(), String> {
+    refuse_parent_components(path)?;
+    ensure_not_recording_in_progress(path)?;
+    let _deleting = ProjectBeingDeleted::begin(path)?;
+
+    if let Some(canonical_path) = recording_target_in(dirs, path)? {
+        let _thumbnails = crate::recording::hold_studio_thumbnail_writes().ok_or_else(|| {
+            "Timed out waiting for the recording's thumbnail to finish writing".to_string()
+        })?;
+        remove_recording_directory(&canonical_path)
+            .map_err(|error| format!("Failed to delete recording: {error}"))?;
+    }
+
+    Ok(())
+}
+
+fn refuse_parent_components(path: &Path) -> Result<(), String> {
     if path
         .components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         return Err("Invalid path".to_string());
     }
-    ensure_not_recording_in_progress(path)?;
-    let _deleting = ProjectBeingDeleted::begin(path)?;
+    Ok(())
+}
+
+pub(crate) fn recording_target_in(
+    dirs: &[PathBuf],
+    path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    refuse_parent_components(path)?;
 
     let canonical_dirs: Vec<_> = dirs
         .iter()
@@ -914,7 +970,7 @@ pub fn delete_recording_directory_in(dirs: &[PathBuf], path: &Path) -> Result<()
         return Err("Path is not inside a recordings directory".to_string());
     }
 
-    let canonical_path = if path
+    if path
         .try_exists()
         .map_err(|error| format!("Failed to inspect recording path: {error}"))?
     {
@@ -928,26 +984,114 @@ pub fn delete_recording_directory_in(dirs: &[PathBuf], path: &Path) -> Result<()
         {
             return Err("Path is not inside a recordings directory".to_string());
         }
-        Some(canonical_path)
+        Ok(Some(canonical_path))
     } else if dirs
         .iter()
         .chain(&canonical_dirs)
         .any(|dir| path.starts_with(dir))
     {
-        None
+        Ok(None)
     } else {
-        return Err("Path is not inside a recordings directory".to_string());
+        Err("Path is not inside a recordings directory".to_string())
+    }
+}
+
+pub(crate) type TrashFn = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrashError {
+    Refused(String),
+    Gone,
+    ThumbnailBusy,
+    Stopped,
+    Trash(String),
+}
+
+pub(crate) fn recording_is_complete(meta: &RecordingMeta) -> bool {
+    recording_status(meta).is_complete()
+}
+
+pub(crate) fn trash_recording_directory_in(
+    dirs: &[PathBuf],
+    path: &Path,
+    _deleting: &ProjectBeingDeleted,
+    same_folder: impl FnOnce(&Path) -> bool,
+    still_wanted: impl FnOnce() -> bool,
+    trash: &TrashFn,
+) -> Result<(), TrashError> {
+    let _thumbnails =
+        crate::recording::hold_studio_thumbnail_writes().ok_or(TrashError::ThumbnailBusy)?;
+    let canonical_path = recording_target_in(dirs, path)
+        .map_err(TrashError::Refused)?
+        .ok_or(TrashError::Gone)?;
+    if !still_wanted() {
+        return Err(TrashError::Stopped);
+    }
+    if !same_folder(&canonical_path) {
+        return Err(TrashError::Refused(
+            "The folder at this path is not the recording that was checked".to_string(),
+        ));
+    }
+    trash(&canonical_path).map_err(TrashError::Trash)
+}
+
+#[cfg(test)]
+pub(crate) mod untouched {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
     };
 
-    if let Some(canonical_path) = canonical_path {
-        let _thumbnails = crate::recording::hold_studio_thumbnail_writes().ok_or_else(|| {
-            "Timed out waiting for the recording's thumbnail to finish writing".to_string()
-        })?;
-        remove_recording_directory(&canonical_path)
-            .map_err(|error| format!("Failed to delete recording: {error}"))?;
+    pub(crate) type Snapshot = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+    pub(crate) fn snapshot(dir: &Path) -> Snapshot {
+        let mut entries = Snapshot::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(dir).unwrap().to_path_buf();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap();
+                    entries.insert(
+                        relative,
+                        Some(target.as_os_str().as_encoded_bytes().to_vec()),
+                    );
+                } else if kind.is_dir() {
+                    entries.insert(relative, None);
+                    pending.push(path);
+                } else {
+                    entries.insert(relative, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        entries
     }
 
-    Ok(())
+    pub(crate) fn assert_folder_intact(dir: &Path, before: &Snapshot) {
+        assert!(dir.is_dir(), "{} still exists", dir.display());
+        assert_eq!(
+            &snapshot(dir),
+            before,
+            "{} is byte for byte unchanged",
+            dir.display()
+        );
+        if let Some(parent) = dir.parent() {
+            assert!(
+                !parent.join(super::DELETING_DIR).exists(),
+                "no folder was set aside for erasing"
+            );
+        }
+    }
+
+    pub(crate) fn assert_untouched(dir: &Path, before: &Snapshot, trash_calls: &[PathBuf]) {
+        assert!(
+            trash_calls.is_empty(),
+            "the Trash was called: {trash_calls:?}"
+        );
+        assert_folder_intact(dir, before);
+    }
 }
 
 const DELETING_DIR: &str = ".cap-deleting";
@@ -4748,5 +4892,372 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).ok();
+    }
+
+    type TrashCalls = Arc<std::sync::Mutex<Vec<PathBuf>>>;
+
+    fn link_to(target: &Path, link: &Path) -> Option<PathBuf> {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        cfg!(unix)
+            .then(|| link.to_path_buf())
+            .filter(|_| target.exists())
+    }
+
+    fn recording_trash(result: Result<(), String>) -> (TrashFn, TrashCalls) {
+        let calls = TrashCalls::default();
+        let seen = calls.clone();
+        let trash: TrashFn = Arc::new(move |path: &Path| {
+            seen.lock().unwrap().push(path.to_path_buf());
+            result.clone()
+        });
+        (trash, calls)
+    }
+
+    #[test]
+    fn l1_trash_hands_the_canonical_folder_to_the_trash_once() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let bundle = write_studio_bundle(&recordings, "doomed", 1);
+        let (trash, calls) = recording_trash(Ok(()));
+        let deleting = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        assert_eq!(
+            trash_recording_directory_in(
+                std::slice::from_ref(&recordings),
+                &bundle,
+                &deleting,
+                |_| true,
+                || true,
+                &trash
+            ),
+            Ok(())
+        );
+        assert_eq!(*calls.lock().unwrap(), [bundle.canonicalize().unwrap()]);
+        assert!(bundle.is_dir(), "only the Trash function moves the folder");
+    }
+
+    #[test]
+    fn l2_trash_refuses_anything_but_a_recording_inside_the_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&recordings).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let kept = write_studio_bundle(&recordings, "keep", 1);
+        let outside = write_studio_bundle(&elsewhere, "outside", 1);
+        let mut refused = vec![
+            outside.clone(),
+            recordings.join("..").join("recordings").join("keep.cap"),
+            recordings.clone(),
+        ];
+        refused.extend(link_to(&outside, &recordings.join("escape.cap")));
+        let recordings_before = untouched::snapshot(&recordings);
+        let elsewhere_before = untouched::snapshot(&elsewhere);
+        let (trash, calls) = recording_trash(Ok(()));
+        for path in &refused {
+            let deleting = ProjectBeingDeleted::begin_exclusive(path).unwrap();
+            let result = trash_recording_directory_in(
+                std::slice::from_ref(&recordings),
+                path,
+                &deleting,
+                |_| true,
+                || true,
+                &trash,
+            );
+            assert!(
+                matches!(result, Err(TrashError::Refused(_))),
+                "{}: {result:?}",
+                path.display()
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(untouched::snapshot(&recordings), recordings_before);
+        assert_eq!(untouched::snapshot(&elsewhere), elsewhere_before);
+        assert!(kept.is_dir());
+    }
+
+    #[test]
+    fn l3_a_trash_error_comes_back_and_the_folder_is_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let bundle = write_studio_bundle(&recordings, "stays", 1);
+        let before = untouched::snapshot(&bundle);
+        let (trash, calls) = recording_trash(Err("no trash".into()));
+        let deleting = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        assert_eq!(
+            trash_recording_directory_in(
+                std::slice::from_ref(&recordings),
+                &bundle,
+                &deleting,
+                |_| true,
+                || true,
+                &trash
+            ),
+            Err(TrashError::Trash("no trash".into()))
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        untouched::assert_folder_intact(&bundle, &before);
+    }
+
+    #[test]
+    fn l4_a_delete_still_cannot_start_while_the_editor_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = write_studio_bundle(root.path(), "open", 1);
+        let editor = ProjectOpenInEditor::begin(&bundle).unwrap();
+        assert_eq!(
+            ProjectBeingDeleted::begin(&bundle).err(),
+            Some(tr::dialog::delete_recording::open_in_editor().to_string())
+        );
+        drop(editor);
+        assert!(ProjectBeingDeleted::begin(&bundle).is_ok());
+    }
+
+    #[test]
+    fn l5_only_a_complete_recording_is_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let segments = r#""segments":[{"display":{"path":"content/segments/segment-0/display.mp4","fps":30}}]"#;
+        let studio = |status: &str| {
+            [
+                r#"{"pretty_name":"S","sharing":null,"#,
+                segments,
+                status,
+                "}",
+            ]
+            .concat()
+        };
+        let cases = [
+            (studio(""), true),
+            (studio(r#","status":{"status":"Complete"}"#), true),
+            (studio(r#","status":{"status":"InProgress"}"#), false),
+            (studio(r#","status":{"status":"NeedsRemux"}"#), false),
+            (
+                studio(r#","status":{"status":"Failed","error":"boom"}"#),
+                false,
+            ),
+            (
+                r#"{"pretty_name":"I","sharing":null,"fps":30,"sample_rate":48000}"#.to_string(),
+                true,
+            ),
+            (
+                r#"{"pretty_name":"I","sharing":null,"recording":true}"#.to_string(),
+                false,
+            ),
+            (
+                r#"{"pretty_name":"I","sharing":null,"recording":false}"#.to_string(),
+                false,
+            ),
+            (
+                r#"{"pretty_name":"I","sharing":null,"error":"upload died"}"#.to_string(),
+                false,
+            ),
+        ];
+        for (index, (meta, complete)) in cases.iter().enumerate() {
+            let bundle = write_bundle(root.path(), &index.to_string(), meta);
+            let meta = RecordingMeta::load_for_project(&bundle).unwrap();
+            assert_eq!(recording_is_complete(&meta), *complete, "{index}");
+            assert_eq!(recording_status(&meta).is_complete(), *complete, "{index}");
+        }
+    }
+
+    #[test]
+    fn l7_an_exclusive_hold_says_who_has_the_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = write_studio_bundle(root.path(), "held", 1);
+        let mut spellings = vec![bundle.clone(), bundle.canonicalize().unwrap()];
+        spellings.extend(link_to(&bundle, &root.path().join("alias.cap")));
+
+        let editor = ProjectOpenInEditor::begin(&bundle).unwrap();
+        for spelling in &spellings {
+            assert_eq!(
+                ProjectBeingDeleted::begin_exclusive(spelling).err(),
+                Some(HeldBy::Editor),
+                "{}",
+                spelling.display()
+            );
+        }
+        drop(editor);
+
+        for held in &spellings {
+            let deleting = ProjectBeingDeleted::begin(held).unwrap();
+            for spelling in &spellings {
+                assert_eq!(
+                    ProjectBeingDeleted::begin_exclusive(spelling).err(),
+                    Some(HeldBy::Deleter),
+                    "{} held as {}",
+                    spelling.display(),
+                    held.display()
+                );
+            }
+            drop(deleting);
+        }
+
+        let exclusive = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        for spelling in &spellings {
+            assert!(
+                ProjectOpenInEditor::begin(spelling).is_none(),
+                "{}",
+                spelling.display()
+            );
+        }
+        drop(exclusive);
+        assert!(ProjectOpenInEditor::begin(&bundle).is_some());
+    }
+
+    #[test]
+    fn l8_a_delete_is_refused_only_while_the_folder_moves_to_the_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let bundle = write_studio_bundle(&recordings, "moving", 1);
+        let mut spellings = vec![bundle.clone(), bundle.canonicalize().unwrap()];
+        spellings.extend(link_to(&bundle, &root.path().join("alias.cap")));
+
+        let first = ProjectBeingDeleted::begin(&bundle).unwrap();
+        let second = ProjectBeingDeleted::begin(&bundle).unwrap();
+        drop((first, second));
+
+        let before = untouched::snapshot(&bundle);
+        let exclusive = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        for spelling in &spellings {
+            assert_eq!(
+                ProjectBeingDeleted::begin(spelling).err(),
+                Some(tr::dialog::delete_recording::already_deleting().to_string()),
+                "{}",
+                spelling.display()
+            );
+        }
+        assert_eq!(
+            delete_recording_directory_in(std::slice::from_ref(&recordings), &bundle).err(),
+            Some(tr::dialog::delete_recording::already_deleting().to_string())
+        );
+        untouched::assert_folder_intact(&bundle, &before);
+        drop(exclusive);
+
+        for spelling in &spellings {
+            assert!(
+                ProjectBeingDeleted::begin(spelling).is_ok(),
+                "{}",
+                spelling.display()
+            );
+        }
+        assert_eq!(
+            delete_recording_directory_in(std::slice::from_ref(&recordings), &bundle),
+            Ok(())
+        );
+        assert!(!bundle.exists());
+    }
+
+    #[test]
+    fn l9_a_folder_that_is_gone_is_reported_gone_and_nothing_is_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let missing = recordings.join("missing.cap");
+        let (trash, calls) = recording_trash(Ok(()));
+        let deleting = ProjectBeingDeleted::begin_exclusive(&missing).unwrap();
+        assert_eq!(
+            trash_recording_directory_in(
+                std::slice::from_ref(&recordings),
+                &missing,
+                &deleting,
+                |_| true,
+                || true,
+                &trash
+            ),
+            Err(TrashError::Gone)
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn l10_a_stop_found_right_before_the_move_moves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let bundle = write_studio_bundle(&recordings, "stays", 1);
+        let before = untouched::snapshot(&bundle);
+        let (trash, calls) = recording_trash(Ok(()));
+        let deleting = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(
+            trash_recording_directory_in(
+                std::slice::from_ref(&recordings),
+                &bundle,
+                &deleting,
+                |_| true,
+                || {
+                    asked.set(asked.get() + 1);
+                    false
+                },
+                &trash
+            ),
+            Err(TrashError::Stopped)
+        );
+        assert_eq!(asked.get(), 1);
+        untouched::assert_untouched(&bundle, &before, &calls.lock().unwrap());
+    }
+
+    #[test]
+    fn l12_a_folder_that_is_not_the_checked_one_is_refused_and_nothing_is_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let bundle = write_studio_bundle(&recordings, "stays", 1);
+        let before = untouched::snapshot(&bundle);
+        let (trash, calls) = recording_trash(Ok(()));
+        let deleting = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let result = trash_recording_directory_in(
+            std::slice::from_ref(&recordings),
+            &bundle,
+            &deleting,
+            |path| {
+                asked.borrow_mut().push(path.to_path_buf());
+                false
+            },
+            || true,
+            &trash,
+        );
+        assert!(matches!(result, Err(TrashError::Refused(_))), "{result:?}");
+        assert_eq!(*asked.borrow(), [bundle.canonicalize().unwrap()]);
+        untouched::assert_untouched(&bundle, &before, &calls.lock().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn l11_a_folder_replaced_while_a_thumbnail_is_written_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let recordings = root.path().join("recordings");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&recordings).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let bundle = write_studio_bundle(&recordings, "swapped", 1);
+        let (trash, calls) = recording_trash(Ok(()));
+        let deleting = ProjectBeingDeleted::begin_exclusive(&bundle).unwrap();
+        let thumbnail = crate::recording::hold_studio_thumbnail_writes().unwrap();
+        let mover = std::thread::spawn({
+            let recordings = recordings.clone();
+            let bundle = bundle.clone();
+            let trash = trash.clone();
+            move || {
+                trash_recording_directory_in(
+                    std::slice::from_ref(&recordings),
+                    &bundle,
+                    &deleting,
+                    |_| true,
+                    || true,
+                    &trash,
+                )
+            }
+        });
+        let moved_away = elsewhere.join("swapped.cap");
+        std::fs::rename(&bundle, &moved_away).unwrap();
+        std::os::unix::fs::symlink(&moved_away, &bundle).unwrap();
+        let before = untouched::snapshot(&moved_away);
+        drop(thumbnail);
+        assert!(matches!(mover.join().unwrap(), Err(TrashError::Refused(_))));
+        untouched::assert_untouched(&moved_away, &before, &calls.lock().unwrap());
     }
 }

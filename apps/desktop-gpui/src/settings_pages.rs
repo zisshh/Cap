@@ -296,6 +296,20 @@ fn drive_direct_offers_provider(
     ) || provider == crate::gdrive::ShareProvider::GoogleDrive
 }
 
+fn toggle_trash_after_save() {
+    let next = !crate::gdrive::cleanup::trash_after_save();
+    if !crate::gdrive::cleanup::set_trash_after_save(next) {
+        tracing::warn!(next, "Could not save the move to Trash setting");
+    }
+}
+
+fn trash_row_shown(
+    status: &crate::gdrive::account::DriveStatus,
+    provider: crate::gdrive::ShareProvider,
+) -> bool {
+    crate::gdrive::cleanup::trash_row_visible(drive_direct_offers_provider(status, provider))
+}
+
 /// The per-field text inputs for one expanded rule's editor. Rebuilt whenever
 /// the rule's structure (conditions/actions lists, types) changes, because the
 /// fields are positional.
@@ -5987,16 +6001,44 @@ impl SettingsWindow {
             );
         }
 
+        let mut cards = vec![
+            self.card(true).child(client).into_any_element(),
+            self.card(true).child(connection).into_any_element(),
+        ];
+        if trash_row_shown(&status, provider) {
+            let on = crate::gdrive::cleanup::trash_after_save();
+            cards.push(
+                self.rows(vec![
+                    self.setting_row(
+                        tr::settings::integrations::drive_direct::trash_after_save(),
+                        Some(
+                            tr::settings::integrations::drive_direct::trash_after_save_description(
+                            ),
+                        ),
+                        self.toggle(
+                            "drive-direct-trash-after-save",
+                            tr::settings::integrations::drive_direct::trash_after_save(),
+                            on,
+                            cx,
+                            |_, cx| {
+                                toggle_trash_after_save();
+                                cx.refresh_windows();
+                            },
+                        )
+                        .into_any_element(),
+                    ),
+                ])
+                .into_any_element(),
+            );
+        }
+
         vec![
             header,
             self.section(
                 tr::settings::integrations::drive_direct::name(),
                 Some(tr::settings::integrations::drive_direct::description()),
                 None,
-                vec![
-                    self.card(true).child(client).into_any_element(),
-                    self.card(true).child(connection).into_any_element(),
-                ],
+                cards,
             )
             .into_any_element(),
         ]
@@ -8851,6 +8893,79 @@ mod tests {
             &DriveStatus::Disconnected,
             ShareProvider::GoogleDrive
         ));
+    }
+
+    #[test]
+    fn the_trash_row_sits_with_the_provider_choice_on_macos_and_starts_off() {
+        use crate::gdrive::{ShareProvider, account::DriveStatus};
+        let macos = cfg!(target_os = "macos");
+        let connected = DriveStatus::Connected { email: None };
+        assert_eq!(trash_row_shown(&connected, ShareProvider::Cap), macos);
+        assert_eq!(
+            trash_row_shown(&DriveStatus::Disconnected, ShareProvider::GoogleDrive),
+            macos
+        );
+        assert!(!trash_row_shown(
+            &DriveStatus::Disconnected,
+            ShareProvider::Cap
+        ));
+        assert!(!trash_row_shown(
+            &DriveStatus::NotConfigured,
+            ShareProvider::Cap
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.json");
+        std::fs::write(&store, "{}").unwrap();
+        crate::store::set_test_tauri_store_path(Some(store));
+        let off = crate::gdrive::cleanup::trash_after_save();
+        crate::store::set_test_tauri_store_path(None);
+        assert!(!off);
+    }
+
+    #[test]
+    fn the_trash_toggle_writes_only_its_own_key() {
+        use crate::gdrive::cleanup::{TRASH_AFTER_SAVE_KEY, trash_after_save};
+        use crate::store::GENERAL_SETTINGS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.json");
+        let before = serde_json::json!({
+            GENERAL_SETTINGS: { "enableNotifications": false, "serverUrl": "https://cap.so" },
+            "other": { "kept": [1, 2, 3] },
+        });
+        std::fs::write(&store, serde_json::to_vec(&before).unwrap()).unwrap();
+        crate::store::set_test_tauri_store_path(Some(store.clone()));
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap()
+        };
+        let without_key = |mut value: serde_json::Value| {
+            if let Some(section) = value
+                .get_mut(GENERAL_SETTINGS)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                section.remove(TRASH_AFTER_SAVE_KEY);
+            }
+            value
+        };
+
+        toggle_trash_after_save();
+        let first = read();
+        let on = trash_after_save();
+        toggle_trash_after_save();
+        let second = read();
+        let off = trash_after_save();
+        crate::store::set_test_tauri_store_path(None);
+
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(on, macos);
+        assert!(!off);
+        if macos {
+            assert_eq!(first[GENERAL_SETTINGS][TRASH_AFTER_SAVE_KEY], true);
+            assert_eq!(second[GENERAL_SETTINGS][TRASH_AFTER_SAVE_KEY], false);
+        }
+        assert_eq!(without_key(first), before);
+        assert_eq!(without_key(second), before);
     }
 
     #[test]

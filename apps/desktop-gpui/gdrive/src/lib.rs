@@ -5,6 +5,7 @@ pub mod share;
 pub mod sidecar;
 mod types;
 pub mod upload;
+pub mod verify;
 
 pub use share::share_file;
 pub use types::*;

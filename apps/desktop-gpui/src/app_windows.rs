@@ -5562,7 +5562,7 @@ fn open_editor_window(
     #[cfg(not(target_os = "macos"))]
     let (bounds, display_id) = opening_window_placement(preferred, cx);
 
-    let Some(open_project) = crate::library::ProjectOpenInEditor::begin(&key) else {
+    let Some(open_project) = begin_editor_session(&key) else {
         tracing::info!(path = %key.display(), "recording is being deleted; editor remains closed");
         return None;
     };
@@ -6997,29 +6997,212 @@ pub fn editor_closed(project_path: &Path, window_id: gpui::WindowId, cx: &mut Ap
         .ok()
         .flatten();
     let instance = handle
-        .update(cx, |view, _window, _cx| view.take_instance())
+        .update(cx, |view, _window, _cx| {
+            view.end_cleanup_check();
+            view.take_instance()
+        })
         .ok()
         .flatten();
+    let plan = close_plan(instance.is_some(), crate::gdrive::cleanup::is_armed(&key));
     if let Some(instance) = instance {
         let refresh =
             gpui_tokio::Tokio::spawn(cx, async move { instance.dispose_with_thumbnail().await });
         let closed = key.clone();
         cx.spawn(async move |cx| {
-            let refreshed = refresh.await.unwrap_or(false);
+            let project = closed.clone();
+            let (refreshed, closing) = after_editor_released(
+                plan,
+                async move { refresh.await.unwrap_or(false) },
+                || async {
+                    gpui_tokio::Tokio::spawn(cx, trash_after_close(project))
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "Save to Drive cleanup task failed");
+                            None
+                        })
+                },
+            )
+            .await;
+            let (cleanup, unshown) =
+                closing.map_or((None, None), |(cleanup, unshown)| (Some(cleanup), unshown));
+            let trashed = matches!(cleanup, Some(crate::gdrive::cleanup::Cleanup::Trashed));
             cx.update(|cx| {
-                if refreshed {
+                if refreshed || trashed {
                     refresh_library_after_delete(cx);
                     let main = cx.global::<AppWindows>().main;
                     main.update(cx, |view, window, cx| view.refresh_open_library(window, cx))
                         .ok();
                 }
-                clean_unused_media(closed, unused_media, cx);
+                if clean_clips_after(cleanup.as_ref()) {
+                    clean_unused_media(closed, unused_media, cx);
+                }
             });
+            if let Some(notice) = unshown {
+                let recording = cx.update(|cx| recording_in_progress(cx));
+                show_close_alert(&notice, recording, show_in_app);
+            }
         })
         .detach();
+    } else {
+        editor_left_without_cleanup(&key);
     }
 
     restore_after_editor_close(&key, cx);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosePlan {
+    DisarmOnly,
+    CleanUnusedMedia,
+    TrashArmed,
+}
+
+fn close_plan(has_instance: bool, armed: bool) -> ClosePlan {
+    match (has_instance, armed) {
+        (false, _) => ClosePlan::DisarmOnly,
+        (true, false) => ClosePlan::CleanUnusedMedia,
+        (true, true) => ClosePlan::TrashArmed,
+    }
+}
+
+fn clean_clips_after(cleanup: Option<&crate::gdrive::cleanup::Cleanup>) -> bool {
+    !matches!(
+        cleanup,
+        Some(crate::gdrive::cleanup::Cleanup::Trashed | crate::gdrive::cleanup::Cleanup::Gone)
+    )
+}
+
+fn begin_editor_session(key: &Path) -> Option<crate::library::ProjectOpenInEditor> {
+    crate::gdrive::cleanup::forget_session(key);
+    crate::library::ProjectOpenInEditor::begin(key)
+}
+
+fn editor_left_without_cleanup(key: &Path) {
+    crate::gdrive::cleanup::disarm(key);
+}
+
+async fn after_editor_released<Dispose, Trash, Trashing, Closing>(
+    plan: ClosePlan,
+    dispose: Dispose,
+    trash: Trash,
+) -> (bool, Option<Closing>)
+where
+    Dispose: std::future::Future<Output = bool>,
+    Trash: FnOnce() -> Trashing,
+    Trashing: std::future::Future<Output = Option<Closing>>,
+{
+    let refreshed = dispose.await;
+    let closing = if plan == ClosePlan::TrashArmed {
+        trash().await
+    } else {
+        None
+    };
+    (refreshed, closing)
+}
+
+type CloseNotice = (String, String);
+
+async fn trash_after_close(
+    project: PathBuf,
+) -> Option<(crate::gdrive::cleanup::Cleanup, Option<CloseNotice>)> {
+    let title = crate::gdrive::recording_title(&project);
+    let result = crate::gdrive::cleanup::trash_armed_after_close(
+        project,
+        crate::gdrive::cleanup::CleanupEnv::live(),
+    )
+    .await?;
+    if refused_by_another_cleanup(&result) {
+        tracing::info!(
+            path = %title,
+            "Save to Drive kept the recording: another cleanup of it was still running when the editor closed"
+        );
+    }
+    let notice = crate::gdrive::cleanup::notice(&result, &title);
+    let unshown = match close_notice_route(notice, crate::notifications::enabled()) {
+        CloseNoticeRoute::Silent => None,
+        CloseNoticeRoute::Desktop((heading, body)) => {
+            match tokio::task::spawn_blocking(move || crate::notifications::show(&heading, &body))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "Could not show the Save to Drive notice"),
+                Err(error) => tracing::warn!(%error, "The Save to Drive notice task failed"),
+            }
+            None
+        }
+        CloseNoticeRoute::InApp(notice) => Some(notice),
+    };
+    Some((result, unshown))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseNoticeRoute {
+    Silent,
+    Desktop(CloseNotice),
+    InApp(CloseNotice),
+}
+
+fn close_notice_route(notice: Option<CloseNotice>, notifications: bool) -> CloseNoticeRoute {
+    match notice {
+        None => CloseNoticeRoute::Silent,
+        Some(notice) if notifications => CloseNoticeRoute::Desktop(notice),
+        Some(notice) => CloseNoticeRoute::InApp(notice),
+    }
+}
+
+/// The close starts with a fresh cancel flag, so `Kept::Cancelled` here can
+/// only be the single-flight refusal: another cleanup of the same recording
+/// was still running.
+fn refused_by_another_cleanup(result: &crate::gdrive::cleanup::Cleanup) -> bool {
+    *result == crate::gdrive::cleanup::Cleanup::Kept(crate::gdrive::cleanup::Kept::Cancelled)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAlert {
+    Shown,
+    DuringRecording,
+    AlreadyOpen,
+}
+
+static CLOSE_ALERT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct CloseAlertOpen;
+
+impl Drop for CloseAlertOpen {
+    fn drop(&mut self) {
+        CLOSE_ALERT_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The alert is app-modal and foreground tasks keep running inside its loop,
+/// so a second close finishing meanwhile would open a second alert on top.
+fn show_close_alert(
+    (heading, body): &CloseNotice,
+    recording: bool,
+    show: impl FnOnce(&str, &str),
+) -> CloseAlert {
+    if recording {
+        tracing::info!(heading = %heading, body = %body, "Save to Drive notice not shown: a recording is in progress");
+        return CloseAlert::DuringRecording;
+    }
+    if CLOSE_ALERT_OPEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        tracing::info!(heading = %heading, body = %body, "Save to Drive notice not shown: another one is still open");
+        return CloseAlert::AlreadyOpen;
+    }
+    let _open = CloseAlertOpen;
+    show(heading, body);
+    CloseAlert::Shown
+}
+
+fn show_in_app(heading: &str, body: &str) {
+    platform::activate_app();
+    platform::alert_dialog(heading, body);
+}
+
+fn recording_in_progress(cx: &App) -> bool {
+    RecordingSession::try_global(cx).is_some_and(|session| session.read(cx).phase != Phase::Idle)
+        || crate::meetings::Meetings::try_global(cx)
+            .is_some_and(|meetings| meetings.read(cx).is_recording())
 }
 
 /// Runs once the closed editor's engine has let go of the media, off the UI
@@ -7311,7 +7494,10 @@ fn close_editor_for_deletion(
         Ok::<_, String>(instance)
     });
     match result {
-        Ok(Ok(instance)) => Ok(instance),
+        Ok(Ok(instance)) => {
+            editor_left_without_cleanup(key);
+            Ok(instance)
+        }
         Ok(Err(error)) => {
             let windows = cx.global_mut::<AppWindows>();
             windows.deleting_editors.remove(key);
@@ -10244,6 +10430,310 @@ mod tests {
                 width: 244.,
                 height: 300.,
             })
+        );
+    }
+
+    fn armed_project(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let library = tempfile::tempdir().unwrap();
+        let project = library.path().join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        let key = editor_key(&project);
+        crate::gdrive::cleanup::forget_session(&key);
+        crate::gdrive::cleanup::arm(
+            &key,
+            crate::gdrive::DriveShare {
+                file_id: "f1".into(),
+                web_view_link: "https://drive.google.com/file/d/f1/view".into(),
+                folder_id: "folder".into(),
+                visibility: crate::gdrive::LinkVisibility::Public,
+                reused: false,
+            },
+            key.join("output/result.mp4"),
+            crate::gdrive::cleanup::edit_fingerprint(&key).unwrap(),
+        )
+        .unwrap();
+        assert!(crate::gdrive::cleanup::is_armed(&key));
+        (library, key)
+    }
+
+    #[test]
+    fn opening_an_editor_forgets_the_last_session_even_when_the_open_is_refused() {
+        use crate::gdrive::cleanup;
+
+        let (_library, key) = armed_project("refused.cap");
+        let deleting = crate::library::ProjectBeingDeleted::begin(&key).unwrap();
+        assert!(begin_editor_session(&key).is_none());
+        assert!(!cleanup::is_armed(&key));
+        drop(deleting);
+
+        let (_library, key) = armed_project("opened.cap");
+        cleanup::note_local_save(&key, &key.join("copy.mp4"));
+        let opened = begin_editor_session(&key);
+        assert!(opened.is_some());
+        assert!(!cleanup::is_armed(&key));
+        drop(opened);
+        assert_eq!(
+            cleanup::arm(
+                &key,
+                crate::gdrive::DriveShare {
+                    file_id: "f1".into(),
+                    web_view_link: "https://drive.google.com/file/d/f1/view".into(),
+                    folder_id: "folder".into(),
+                    visibility: crate::gdrive::LinkVisibility::Public,
+                    reused: false,
+                },
+                key.join("output/result.mp4"),
+                cleanup::edit_fingerprint(&key).unwrap(),
+            ),
+            Ok(())
+        );
+        cleanup::forget_session(&key);
+    }
+
+    #[test]
+    fn closing_an_editor_moves_only_what_was_armed_and_cleans_clips_otherwise() {
+        use crate::gdrive::cleanup::{Cleanup, Kept};
+
+        assert_eq!(close_plan(false, false), ClosePlan::DisarmOnly);
+        assert_eq!(close_plan(false, true), ClosePlan::DisarmOnly);
+        assert_eq!(close_plan(true, false), ClosePlan::CleanUnusedMedia);
+        assert_eq!(close_plan(true, true), ClosePlan::TrashArmed);
+        assert!(clean_clips_after(None));
+        assert!(clean_clips_after(Some(&Cleanup::Off)));
+        assert!(clean_clips_after(Some(&Cleanup::Kept(
+            Kept::EditedAfterSave
+        ))));
+        assert!(!clean_clips_after(Some(&Cleanup::Trashed)));
+        assert!(!clean_clips_after(Some(&Cleanup::Gone)));
+    }
+
+    #[test]
+    fn an_editor_closed_without_an_instance_or_for_deletion_only_disarms() {
+        let (_library, key) = armed_project("no-instance.cap");
+        assert!(key.exists());
+        editor_left_without_cleanup(&key);
+        assert!(!crate::gdrive::cleanup::is_armed(&key));
+        assert!(key.exists());
+
+        let (_library, key) = armed_project("deleting.cap");
+        editor_left_without_cleanup(&key);
+        assert!(!crate::gdrive::cleanup::is_armed(&key));
+        assert!(key.exists());
+    }
+
+    #[test]
+    fn only_the_closed_editors_own_recording_is_planned_for_the_move() {
+        use crate::gdrive::cleanup::{forget_session, is_armed};
+
+        let (_armed_library, armed) = armed_project("armed.cap");
+        let other_library = tempfile::tempdir().unwrap();
+        let other = other_library.path().join("other.cap");
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert_eq!(
+            close_plan(true, is_armed(&editor_key(&other))),
+            ClosePlan::CleanUnusedMedia
+        );
+        assert_eq!(close_plan(true, is_armed(&armed)), ClosePlan::TrashArmed);
+        let spelled = armed
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(armed.file_name().unwrap());
+        assert_eq!(
+            close_plan(true, is_armed(&editor_key(&spelled))),
+            ClosePlan::TrashArmed
+        );
+        forget_session(&armed);
+    }
+
+    #[tokio::test]
+    async fn the_move_is_asked_for_only_after_the_editor_lets_go_of_the_media() {
+        use std::cell::RefCell;
+
+        let steps = RefCell::new(Vec::new());
+        let (refreshed, closing) = after_editor_released(
+            ClosePlan::TrashArmed,
+            async {
+                steps.borrow_mut().push("released");
+                true
+            },
+            || {
+                steps.borrow_mut().push("move asked");
+                async { Some("moved") }
+            },
+        )
+        .await;
+        assert!(refreshed);
+        assert_eq!(closing, Some("moved"));
+        assert_eq!(*steps.borrow(), ["released", "move asked"]);
+
+        for plan in [ClosePlan::CleanUnusedMedia, ClosePlan::DisarmOnly] {
+            let steps = RefCell::new(Vec::new());
+            let (refreshed, closing) = after_editor_released(
+                plan,
+                async {
+                    steps.borrow_mut().push("released");
+                    false
+                },
+                || {
+                    steps.borrow_mut().push("move asked");
+                    async { Some("moved") }
+                },
+            )
+            .await;
+            assert!(!refreshed);
+            assert_eq!(closing, None);
+            assert_eq!(*steps.borrow(), ["released"], "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn every_notice_of_an_armed_close_is_told_in_the_app_when_desktop_notifications_are_off() {
+        use crate::gdrive::cleanup::{Cleanup, Kept, notice};
+        use cap_gdrive::verify::VerifyError;
+
+        let results = [
+            Cleanup::Trashed,
+            Cleanup::Kept(Kept::EditedAfterSave),
+            Cleanup::Kept(Kept::InUse),
+            Cleanup::Kept(Kept::NotVerified(VerifyError::Drive(
+                crate::gdrive::DriveError::Offline,
+            ))),
+        ];
+        for result in results {
+            let told = notice(&result, "Demo").unwrap_or_else(|| panic!("{result:?} has a notice"));
+            assert_eq!(
+                close_notice_route(Some(told.clone()), true),
+                CloseNoticeRoute::Desktop(told.clone()),
+                "{result:?}"
+            );
+            assert_eq!(
+                close_notice_route(Some(told.clone()), false),
+                CloseNoticeRoute::InApp(told),
+                "{result:?}"
+            );
+        }
+        for result in [Cleanup::Off, Cleanup::Gone, Cleanup::Kept(Kept::Cancelled)] {
+            assert_eq!(notice(&result, "Demo"), None, "{result:?}");
+            for notifications in [true, false] {
+                assert_eq!(
+                    close_notice_route(None, notifications),
+                    CloseNoticeRoute::Silent
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_close_refused_for_another_running_cleanup_is_logged() {
+        use crate::gdrive::cleanup::{Cleanup, Kept};
+
+        assert!(refused_by_another_cleanup(&Cleanup::Kept(Kept::Cancelled)));
+        for result in [
+            Cleanup::Off,
+            Cleanup::Gone,
+            Cleanup::Trashed,
+            Cleanup::Kept(Kept::InUse),
+            Cleanup::Kept(Kept::EditedAfterSave),
+        ] {
+            assert!(!refused_by_another_cleanup(&result), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_close_alert_waits_for_no_recording_and_never_stacks() {
+        use std::cell::RefCell;
+
+        let notice = ("Moved to the Trash".to_string(), "body".to_string());
+        let shown = RefCell::new(Vec::new());
+
+        assert_eq!(
+            show_close_alert(&notice, true, |heading, _| shown
+                .borrow_mut()
+                .push(heading.to_string())),
+            CloseAlert::DuringRecording
+        );
+        assert!(shown.borrow().is_empty());
+
+        let mut nested = None;
+        let outcome = show_close_alert(&notice, false, |heading, _| {
+            shown.borrow_mut().push(heading.to_string());
+            nested = Some(show_close_alert(&notice, false, |_, _| {
+                shown.borrow_mut().push("stacked".to_string())
+            }));
+        });
+        assert_eq!(outcome, CloseAlert::Shown);
+        assert_eq!(nested, Some(CloseAlert::AlreadyOpen));
+        assert_eq!(*shown.borrow(), ["Moved to the Trash"]);
+
+        assert_eq!(
+            show_close_alert(&notice, false, |heading, _| shown
+                .borrow_mut()
+                .push(heading.to_string())),
+            CloseAlert::Shown
+        );
+        assert_eq!(shown.borrow().len(), 2);
+    }
+
+    fn top_level_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let rest = &source[start..];
+        let end = rest.find("\n}\n").map_or(rest.len(), |end| end + 2);
+        &rest[..end]
+    }
+
+    #[test]
+    fn closing_stops_a_running_check_before_planning_and_deletion_disarms() {
+        let source = include_str!("app_windows.rs");
+
+        let closed = top_level_body(source, "pub fn editor_closed(");
+        let stop = closed
+            .find("view.end_cleanup_check()")
+            .expect("closing must stop a check that is still running");
+        let plan = closed.find("close_plan(").expect("close_plan");
+        assert!(
+            stop < plan,
+            "the check must stop before the plan reads the arm"
+        );
+        assert!(closed.contains("editor_left_without_cleanup(&key)"));
+        let order = [
+            "instance.dispose_with_thumbnail().await",
+            "after_editor_released(",
+            "refresh.await",
+            "trash_after_close(project)",
+            "recording_in_progress(cx)",
+            "show_close_alert(",
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|step| {
+                closed
+                    .find(step)
+                    .unwrap_or_else(|| panic!("editor_closed must contain {step}"))
+            })
+            .collect();
+        assert!(
+            at.windows(2).all(|pair| pair[0] < pair[1]),
+            "the close must release the media, then ask for the move, then tell: {order:?} at {at:?}"
+        );
+        assert!(
+            !closed.contains("platform::alert_dialog("),
+            "the close alert goes only through show_close_alert"
+        );
+        let in_app = top_level_body(source, "fn show_in_app(");
+        let front = in_app.find("platform::activate_app()").expect("activate");
+        let alert = in_app.find("platform::alert_dialog(").expect("alert");
+        assert!(front < alert, "Cap comes to the front before the alert");
+
+        let deletion = top_level_body(source, "fn close_editor_for_deletion(");
+        let closed_arm = deletion.find("Ok(Ok(instance)) => {").expect("Ok arm");
+        let refused_arm = deletion.find("Ok(Err(error)) => {").expect("Err arm");
+        assert!(
+            deletion[closed_arm..refused_arm].contains("editor_left_without_cleanup(key)"),
+            "a recording closed for deletion must be disarmed"
         );
     }
 }

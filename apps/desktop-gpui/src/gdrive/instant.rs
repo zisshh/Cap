@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+use super::cleanup::{self, Cleanup, CleanupEnv, SavedShare};
 use super::{DriveError, DriveShare, LinkVisibility, ShareFailure, ShareRequest};
 use crate::i18n::tr;
 use crate::store::PostInstantBehaviour;
@@ -70,6 +71,7 @@ fn finish(
     result: Result<DriveShare, ShareFailure>,
     cx: &mut gpui::App,
 ) {
+    let cleanup = cleanup_after(project_dir, &result, cleanup::cleanup_enabled());
     match result {
         Ok(share) => {
             let link = link_to_copy(&share);
@@ -94,8 +96,11 @@ fn finish(
                     project_dir.to_path_buf(),
                     Some(link),
                     Some(super::sharing_meta(&share).id),
-                    None,
+                    crate::automation::hold_instant_rules(project_dir),
                 );
+            }
+            if let Some(saved) = cleanup {
+                trash_after_save(saved, cx);
             }
         }
         Err(failure) => {
@@ -109,6 +114,50 @@ fn finish(
             }
         }
     }
+}
+
+fn cleanup_after(
+    project_dir: &Path,
+    result: &Result<DriveShare, ShareFailure>,
+    enabled: bool,
+) -> Option<SavedShare> {
+    let share = result.as_ref().ok()?;
+    enabled.then(|| SavedShare {
+        project_dir: project_dir.to_path_buf(),
+        file: project_dir.join(INSTANT_OUTPUT),
+        share: share.clone(),
+        editor: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+fn trash_after_save(saved: SavedShare, cx: &mut gpui::App) {
+    let title = super::recording_title(&saved.project_dir);
+    let cleanup = gpui_tokio::Tokio::spawn(cx, async move {
+        cleanup::trash_saved(saved, &CleanupEnv::live()).await
+    });
+    cx.spawn(async move |cx| {
+        let result = cleanup.await;
+        cx.update(|cx| {
+            match &result {
+                Ok(result) => {
+                    if let Some((title, body)) = cleanup_notice(result, &title) {
+                        notify(title, body, cx);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "The move to the Trash stopped; the recording stays");
+                }
+            }
+            crate::app_windows::refresh_library_after_delete(cx);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+fn cleanup_notice(result: &Cleanup, title: &str) -> Option<(String, String)> {
+    cleanup::notice(result, title)
 }
 
 fn success_notice(visibility: &LinkVisibility) -> (String, String) {
@@ -193,6 +242,69 @@ mod tests {
         assert!(body.ends_with(tr::gdrive::private_link_busy()));
         let (_, body) = success_notice(&LinkVisibility::Private(PrivateReason::SharingRestricted));
         assert!(body.ends_with(tr::gdrive::private_link()));
+    }
+
+    #[test]
+    fn i1_each_cleanup_result_has_its_notice() {
+        assert_eq!(
+            cleanup_notice(&Cleanup::Trashed, "Demo"),
+            Some((
+                tr::gdrive::trashed_title().to_string(),
+                tr::gdrive::trashed_body("Demo")
+            ))
+        );
+        for result in [
+            Cleanup::Off,
+            Cleanup::Gone,
+            Cleanup::Kept(cleanup::Kept::Cancelled),
+            Cleanup::Kept(cleanup::Kept::NotVerified(
+                cap_gdrive::verify::VerifyError::Cancelled,
+            )),
+        ] {
+            assert_eq!(cleanup_notice(&result, "Demo"), None, "{result:?}");
+        }
+        let kept = [
+            cleanup::Kept::Private,
+            cleanup::Kept::NotVerified(cap_gdrive::verify::VerifyError::ChecksumMismatch),
+            cleanup::Kept::EditedAfterSave,
+            cleanup::Kept::CopySavedInside,
+            cleanup::Kept::OpenInEditor,
+            cleanup::Kept::InUse,
+            cleanup::Kept::NotComplete,
+            cleanup::Kept::Recovered,
+            cleanup::Kept::CapUploadPending,
+            cleanup::Kept::NotInRecordings,
+            cleanup::Kept::TrashFailed("no trash".into()),
+        ];
+        for reason in kept {
+            let body = cleanup::kept_message(&reason).unwrap();
+            assert_eq!(
+                cleanup_notice(&Cleanup::Kept(reason.clone()), "Demo"),
+                Some((tr::gdrive::kept_title().to_string(), body)),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn i2_only_a_saved_share_with_the_cleanup_on_moves_the_uploaded_file() {
+        let dir = PathBuf::from("/recordings/Demo.cap");
+        let saved = share("link", LinkVisibility::Public);
+        let request = cleanup_after(&dir, &Ok(saved.clone()), true).unwrap();
+        assert_eq!(request.project_dir, dir);
+        assert_eq!(request.file, dir.join("content").join("output.mp4"));
+        assert_eq!(request.share, saved);
+        assert_eq!(request.editor, None);
+        assert!(!request.cancel.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(cleanup_after(&dir, &Ok(saved), false).is_none());
+        for failure in [
+            ShareFailure::Drive(DriveError::Offline),
+            ShareFailure::Drive(DriveError::Cancelled),
+            ShareFailure::AlreadyUploading,
+        ] {
+            assert!(cleanup_after(&dir, &Err(failure), true).is_none());
+        }
     }
 
     #[test]

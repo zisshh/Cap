@@ -88,17 +88,20 @@ pub(crate) fn parse_file(body: &str) -> Result<FileInfo, DriveError> {
     let value = parse_json(body)?;
     let id = text(&value["id"])
         .ok_or_else(|| DriveError::Protocol("Google Drive sent a file without an id".into()))?;
-    let size = match &value["size"] {
-        Value::String(s) => s.parse().ok(),
-        Value::Number(n) => n.as_u64(),
-        _ => None,
-    };
     Ok(FileInfo {
         id,
         web_view_link: text(&value["webViewLink"]),
         trashed: value["trashed"].as_bool().unwrap_or(false),
-        size,
+        size: size_of(&value["size"]),
     })
+}
+
+fn size_of(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
 }
 
 pub(crate) async fn with_token<T, R, F, Fut>(tokens: &T, call: F) -> Result<R, DriveError>
@@ -157,6 +160,51 @@ pub async fn get_file(
     match status {
         404 => Ok(None),
         s if is_success(s) => parse_file(&body).map(Some),
+        s => Err(classify(s, &body)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRecord {
+    pub id: String,
+    pub size: Option<u64>,
+    pub md5_checksum: Option<String>,
+    pub trashed: bool,
+}
+
+pub(crate) fn parse_record(body: &str) -> Result<RemoteRecord, DriveError> {
+    let value = parse_json(body)?;
+    let id = text(&value["id"])
+        .ok_or_else(|| DriveError::Protocol("Google Drive sent a record without an id".into()))?;
+    let trashed = value["trashed"].as_bool().ok_or_else(|| {
+        DriveError::Protocol("Google Drive sent a record without its trashed state".into())
+    })?;
+    Ok(RemoteRecord {
+        id,
+        size: size_of(&value["size"]),
+        md5_checksum: text(&value["md5Checksum"]),
+        trashed,
+    })
+}
+
+pub async fn file_record(
+    http: &DriveHttp,
+    endpoints: &Endpoints,
+    token: &str,
+    file_id: &str,
+) -> Result<Option<RemoteRecord>, DriveError> {
+    let response = http
+        .api
+        .get(url(&endpoints.api, &["files", file_id])?)
+        .bearer_auth(token)
+        .query(&[("fields", "id,size,md5Checksum,trashed")])
+        .send()
+        .await
+        .map_err(network_error)?;
+    let (status, body) = read(response).await?;
+    match status {
+        404 => Ok(None),
+        s if is_success(s) => parse_record(&body).map(Some),
         s => Err(classify(s, &body)),
     }
 }
@@ -363,7 +411,64 @@ pub fn classify(status: u16, body: &str) -> DriveError {
 
 #[cfg(test)]
 mod tests {
-    use super::network_error;
+    use super::{DriveError, RemoteRecord, network_error, parse_record};
+
+    #[test]
+    fn v17_parse_record_reads_size_checksum_and_trashed() {
+        assert_eq!(
+            parse_record(
+                r#"{"id":"f1","size":"12","md5Checksum":"900150983cd24fb0d6963f7d28e17f72","trashed":false}"#
+            ),
+            Ok(RemoteRecord {
+                id: "f1".into(),
+                size: Some(12),
+                md5_checksum: Some("900150983cd24fb0d6963f7d28e17f72".into()),
+                trashed: false,
+            })
+        );
+        assert_eq!(
+            parse_record(r#"{"id":"f1","size":12,"trashed":true}"#),
+            Ok(RemoteRecord {
+                id: "f1".into(),
+                size: Some(12),
+                md5_checksum: None,
+                trashed: true,
+            })
+        );
+        assert_eq!(
+            parse_record(r#"{"id":"f1","size":"not a number","md5Checksum":"","trashed":false}"#),
+            Ok(RemoteRecord {
+                id: "f1".into(),
+                size: None,
+                md5_checksum: None,
+                trashed: false,
+            })
+        );
+    }
+
+    #[test]
+    fn v17_parse_record_refuses_a_record_without_an_id_or_trashed() {
+        assert!(matches!(
+            parse_record(r#"{"size":"12","md5Checksum":"x","trashed":false}"#),
+            Err(DriveError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_record(r#"{"id":"","size":"12","trashed":false}"#),
+            Err(DriveError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_record(r#"{"id":"f1","size":"12","md5Checksum":"x"}"#),
+            Err(DriveError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_record(r#"{"id":"f1","size":"12","trashed":"no"}"#),
+            Err(DriveError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_record("not json"),
+            Err(DriveError::Protocol(_))
+        ));
+    }
 
     #[tokio::test]
     async fn a_request_error_never_carries_the_upload_session_address() {

@@ -1403,3 +1403,49 @@ fn screenshot_reupload_never_reuses_a_drive_id() {
     );
     assert_eq!(screenshot_existing_id(None), None);
 }
+
+#[tokio::test]
+async fn rules_finished_for_waits_for_the_instant_hold_on_the_folder() {
+    use futures_util::FutureExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("cleanup-wait.cap");
+    std::fs::create_dir_all(&project).unwrap();
+    assert!(rules_finished_for(&project).now_or_never().is_some());
+
+    let hold = InstantRulesHold::take(&project);
+    let mut waiting = Box::pin(rules_finished_for(&project));
+    assert!((&mut waiting).now_or_never().is_none());
+    drop(hold);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn runs_active_for_sees_a_claimed_run_or_a_hold_under_any_name() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("cleanup-active.cap");
+    std::fs::create_dir_all(&project).unwrap();
+    assert!(!runs_active_for(&project));
+
+    let canonical = project.canonicalize().unwrap();
+    for trigger in FOLDER_TRIGGERS {
+        let run = running_events()
+            .claim(trigger, event_key(&canonical))
+            .unwrap();
+        assert!(runs_active_for(&project));
+        drop(run);
+        assert!(!runs_active_for(&project));
+    }
+
+    let unrelated = running_events()
+        .claim(Trigger::RecordingStarted, event_key(&project))
+        .unwrap();
+    assert!(!runs_active_for(&project));
+    drop(unrelated);
+
+    let hold = InstantRulesHold::take(&project);
+    assert!(runs_active_for(&project));
+    drop(hold);
+    assert!(!runs_active_for(&project));
+}

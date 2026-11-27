@@ -320,6 +320,10 @@ pub(crate) fn record_preserve_local(project: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn preserves_local(state: &UploadState) -> bool {
+    state.preserve_local
+}
+
 pub(crate) fn record_failure(project: &Path, error: &str) -> Result<(), String> {
     if let Some(mut state) = read_state(project)? {
         state.fail(error.to_string(), now());
@@ -1498,6 +1502,14 @@ mod tests {
                 error: "network".into(),
             }),
         }
+    }
+
+    #[test]
+    fn preserves_local_follows_the_recorded_flag() {
+        let fixture = Fixture::new();
+        assert!(!preserves_local(&fixture.state()));
+        record_preserve_local(&fixture.project()).unwrap();
+        assert!(preserves_local(&fixture.state()));
     }
 
     #[test]

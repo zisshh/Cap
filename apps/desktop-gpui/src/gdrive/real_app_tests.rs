@@ -301,3 +301,51 @@ async fn real_app_instant_keeps_a_private_link_when_sharing_is_refused() {
     let log = sandbox.log("private");
     assert!(log.contains("Google Drive link is private"), "{log}");
 }
+
+fn first_project_in(directory: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "cap"))
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn real_app_instant_on_drive_moves_the_recording_to_the_trash_once_proved() {
+    let name = "trash";
+    let fake = FakeGoogle::start();
+    let sandbox = Sandbox::new(&fake);
+    sandbox.set_general(super::cleanup::TRASH_AFTER_SAVE_KEY, json!(true));
+    let trash = sandbox.root.path().join("trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    let trash_env = trash.to_string_lossy().into_owned();
+    let deadline = Instant::now() + DEADLINE;
+    let app = sandbox.launch(
+        name,
+        &fake,
+        &[
+            ("CAP_GPUI_AUTO_RECORD", "instant:3"),
+            ("CAP_GPUI_FAKE_TRASH_DIR", trash_env.as_str()),
+        ],
+    );
+    wait_for_uploads(&fake, &sandbox, name, 1).await;
+    let trashed = loop {
+        if let Some(project) = first_project_in(&trash) {
+            break project;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the recording never reached the sandbox Trash\n{}",
+            sandbox.log(name)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    drop(app);
+
+    let file = uploaded_video(&fake);
+    let output = trashed.join("content").join("output.mp4");
+    assert_eq!(file.bytes, std::fs::read(&output).unwrap());
+    assert_eq!(first_project_in(&sandbox.recordings()), None);
+    assert_no_cap_server(&sandbox, name);
+}

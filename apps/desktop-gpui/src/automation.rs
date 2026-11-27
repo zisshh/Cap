@@ -490,6 +490,41 @@ pub async fn instant_rules_finished(project_dir: &Path) {
     }
 }
 
+const FOLDER_TRIGGERS: [Trigger; 3] = [
+    Trigger::StudioRecordingFinished,
+    Trigger::InstantRecordingFinished,
+    Trigger::UploadCompleted,
+];
+
+fn folder_event_keys(project_dir: &Path) -> Vec<String> {
+    let mut keys = vec![event_key(project_dir)];
+    if let Ok(canonical) = project_dir.canonicalize()
+        && canonical != project_dir
+    {
+        keys.push(event_key(&canonical));
+    }
+    keys
+}
+
+pub async fn rules_finished_for(project_dir: &Path) {
+    let keys = folder_event_keys(project_dir);
+    for trigger in FOLDER_TRIGGERS {
+        for key in &keys {
+            running_events().finished(trigger, key).await;
+        }
+    }
+    instant_rules_finished(project_dir).await;
+}
+
+pub fn runs_active_for(project_dir: &Path) -> bool {
+    let keys = folder_event_keys(project_dir);
+    let running = running_events()
+        .lock()
+        .iter()
+        .any(|(trigger, key)| FOLDER_TRIGGERS.contains(trigger) && keys.contains(key));
+    running || instant_rules_running(project_dir)
+}
+
 /// The Instant queue keeps the folder until the returned run finishes, since
 /// the rules may read it after the upload's optional cleanup would remove it.
 /// `image_path` is the screenshot's PNG when the upload was a screenshot, so

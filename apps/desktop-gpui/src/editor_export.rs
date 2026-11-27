@@ -16,6 +16,7 @@ use cap_export::preview::{
 use cap_export::settings::ExportSettings;
 use cap_export::tracks::{self, TrackKind, TrackProgress};
 use cap_export::{ExporterBase, make_cursor_only_project};
+use cap_gdrive::verify::UploadProof;
 use cap_project::{BackgroundSource, RecordingMeta, XY};
 use cap_utils::export_resources::{
     DiskBudget, ExportResources, estimated_working_bytes, is_resource_stop,
@@ -27,6 +28,7 @@ use gpui::{
 };
 
 use crate::editor_window::EditorWindow;
+use crate::gdrive::cleanup::{self, EditFingerprint, Kept};
 use crate::gdrive::{DriveError, LinkRoute, ShareFailure, ShareProvider};
 use crate::i18n::tr;
 use crate::sign_in::{SignIn, SignInEvent, SignInOrigin, SignInOutcome};
@@ -426,6 +428,8 @@ pub struct ExportUi {
     pub organization_id: Option<String>,
     pub share_link: Option<String>,
     pub share_private_note: Option<String>,
+    pub render_fingerprint: Option<EditFingerprint>,
+    pub done_cleanup: Option<DoneCleanup>,
     pub reuploading: bool,
     pub upload_progress: f32,
     pub copy_link_pressed: bool,
@@ -581,6 +585,8 @@ impl ExportUi {
             organization_id: prefs.organization_id,
             share_link: None,
             share_private_note: None,
+            render_fingerprint: None,
+            done_cleanup: None,
             reuploading: false,
             upload_progress: 0.0,
             copy_link_pressed: false,
@@ -1350,8 +1356,7 @@ impl EditorWindow {
         let project_path = self.project_path.clone();
         let mut project = self.project.clone();
         project.screen_enhancement = screen_enhancement(ui.enhance_quality);
-        ui.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = ui.cancel.clone();
+        let cancel = ui.begin_run(&self.project_path);
         ui.phase = if destination == ExportDestination::File {
             ExportPhase::ChoosingFile
         } else {
@@ -1512,10 +1517,7 @@ impl EditorWindow {
                             crate::app_sounds::play_notification();
                         }
                         let _ = this.update(cx, |this, cx| {
-                            if let Some(ui) = this.export.as_mut() {
-                                ui.phase = ExportPhase::Done;
-                                ui.output_path = Some(path);
-                            }
+                            finish_local_save(&this.project_path, this.export.as_mut(), path);
                             cx.notify();
                         });
                     }
@@ -1572,8 +1574,7 @@ impl EditorWindow {
         let force_ffmpeg_decoder = ui.force_ffmpeg;
         let estimate = estimated_tracks_bytes(&ui.track_options, &selection, fps, duration);
         let folder_name = export_name_stem(&pretty_name, 0);
-        ui.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = ui.cancel.clone();
+        let cancel = ui.begin_run(&self.project_path);
         ui.phase = ExportPhase::ChoosingFile;
         ui.error = None;
         ui.rendered = 0;
@@ -1704,6 +1705,9 @@ impl EditorWindow {
             let result = export.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(ui) = this.export.as_mut() else {
+                    if let Ok(Ok(_)) = &result {
+                        finish_local_save(&this.project_path, None, folder);
+                    }
                     return;
                 };
                 match result {
@@ -1715,8 +1719,7 @@ impl EditorWindow {
                             "editor tracks export completed"
                         );
                         crate::app_sounds::play_notification();
-                        ui.phase = ExportPhase::Done;
-                        ui.output_path = Some(folder);
+                        finish_local_save(&this.project_path, Some(ui), folder);
                     }
                     Ok(Err(error)) => {
                         let cancelled = !is_resource_stop(&error)
@@ -1759,8 +1762,7 @@ impl EditorWindow {
         let estimate = format.estimated_bytes(duration);
         let extension = format.extension();
         let default = export_file_name(&pretty_name, extension);
-        ui.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = ui.cancel.clone();
+        let cancel = ui.begin_run(&self.project_path);
         ui.phase = ExportPhase::ChoosingFile;
         ui.error = None;
         ui.rendered = 0;
@@ -1887,6 +1889,9 @@ impl EditorWindow {
             let result = export.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(ui) = this.export.as_mut() else {
+                    if let Ok(Ok(file)) = result {
+                        finish_local_save(&this.project_path, None, file);
+                    }
                     return;
                 };
                 match result {
@@ -1898,8 +1903,7 @@ impl EditorWindow {
                             "editor audio export completed"
                         );
                         crate::app_sounds::play_notification();
-                        ui.phase = ExportPhase::Done;
-                        ui.output_path = Some(file);
+                        finish_local_save(&this.project_path, Some(ui), file);
                     }
                     Ok(Err(error)) => {
                         let cancelled = !is_resource_stop(&error)
@@ -2048,7 +2052,7 @@ impl EditorWindow {
         let Some(path) = ui.clipboard_retry_path().map(Path::to_path_buf) else {
             return;
         };
-        ui.cancel = Arc::new(AtomicBool::new(false));
+        ui.begin_run(&self.project_path);
         ui.copy_completed_export(path, |path| {
             let result = platform::copy_file_to_clipboard(path, cx);
             crate::app_sounds::play_notification();
@@ -2115,6 +2119,7 @@ impl EditorWindow {
         }
         let drive = route == LinkRoute::Drive;
         if drive && crate::gdrive::share_in_flight(&self.project_path) {
+            ui.begin_run(&self.project_path);
             ui.phase = ExportPhase::Failed;
             ui.error = Some(tr::gdrive::already_uploading().to_string());
             cx.notify();
@@ -2124,6 +2129,14 @@ impl EditorWindow {
             ShareProvider::GoogleDrive
         } else {
             ShareProvider::Cap
+        };
+        let render_fingerprint = if drive {
+            self.render_fingerprint(cx)
+        } else {
+            None
+        };
+        let Some(ui) = self.export.as_mut() else {
+            return;
         };
 
         let estimate = ui
@@ -2156,13 +2169,14 @@ impl EditorWindow {
                 .first()
                 .map(|org| org.id.clone())
         });
-        ui.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = ui.cancel.clone();
+        let cancel = ui.begin_run(&self.project_path);
         ui.phase = ExportPhase::Starting;
         ui.reuploading = crate::gdrive::current_sharing(self.sharing.as_ref(), provider).is_some();
         ui.error = None;
         ui.share_link = None;
         ui.share_private_note = None;
+        ui.render_fingerprint = render_fingerprint;
+        ui.done_cleanup = None;
         ui.upload_progress = 0.0;
         ui.rendered = 0;
         ui.total_frames = 0;
@@ -2255,6 +2269,7 @@ impl EditorWindow {
             match export.await {
                 Ok(Ok(path)) => {
                     let upload_file = path.clone();
+                    let checked_file = path.clone();
                     let _ = this.update(cx, |this, cx| {
                         if let Some(ui) = this.export.as_mut() {
                             ui.phase = ExportPhase::Uploading;
@@ -2320,22 +2335,46 @@ impl EditorWindow {
 
                     match upload.await {
                         Ok(LinkUpload::Drive(Ok(share))) => {
-                            let _ = this.update(cx, |this, cx| {
-                                if let Ok(meta) =
-                                    RecordingMeta::load_for_project(&this.project_path)
-                                {
-                                    this.sharing = meta.sharing;
-                                }
-                                if let Some(ui) = this.export.as_mut() {
-                                    ui.complete_drive_share(share, |link| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            link,
-                                        ));
-                                        crate::app_sounds::play_notification();
-                                    });
-                                }
-                                cx.notify();
-                            });
+                            let checked = share.clone();
+                            let check = this
+                                .update(cx, |this, cx| {
+                                    if let Ok(meta) =
+                                        RecordingMeta::load_for_project(&this.project_path)
+                                    {
+                                        this.sharing = meta.sharing;
+                                    }
+                                    let mut check = false;
+                                    if let Some(ui) = this.export.as_mut() {
+                                        ui.complete_drive_share(share, |link| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                link,
+                                            ));
+                                            crate::app_sounds::play_notification();
+                                        });
+                                        if ui.phase == ExportPhase::Done
+                                            && cleanup::trash_after_save()
+                                        {
+                                            ui.done_cleanup = Some(DoneCleanup::Checking);
+                                            check = true;
+                                        }
+                                    }
+                                    cx.notify();
+                                    check
+                                })
+                                .unwrap_or(false);
+                            if check {
+                                check_and_arm(
+                                    &this,
+                                    cx,
+                                    CleanupCheck {
+                                        project_dir: project_path.clone(),
+                                        file: checked_file,
+                                        share: checked,
+                                        cancel: cancel.clone(),
+                                    },
+                                )
+                                .await;
+                            }
                         }
                         Ok(LinkUpload::Drive(Err(failure))) => {
                             match drive_failure_message(&failure, cancel.load(Ordering::Relaxed)) {
@@ -3074,49 +3113,12 @@ impl EditorWindow {
         let route = export_link_route(ui.auth_rejected);
         let sign_in_pending = SignIn::global(cx).read(cx).is_pending();
         let has_link = self.current_sharing().is_some();
-        let (label, icon, primary) = match ui.destination {
-            ExportDestination::File if ui.format == ExportFormatKind::Tracks => (
-                tr::editor::export::tracks::cta(),
-                Some("icons/folder.svg"),
-                true,
-            ),
-            ExportDestination::File if ui.format == ExportFormatKind::Audio => (
-                tr::editor::export::audio::cta(),
-                Some("icons/music.svg"),
-                true,
-            ),
-            ExportDestination::File => (
-                tr::editor::export::cta::file(),
-                Some("icons/folder.svg"),
-                true,
-            ),
-            ExportDestination::Clipboard => (
-                tr::editor::export::cta::clipboard(),
-                Some("icons/copy.svg"),
-                true,
-            ),
-            ExportDestination::Link => match link_cta(route, sign_in_pending, has_link) {
-                LinkCta::CancelSignIn => (tr::editor::export::cta::cancel_sign_in(), None, false),
-                LinkCta::SignIn => (
-                    tr::editor::export::cta::sign_in(),
-                    Some("icons/link.svg"),
-                    true,
-                ),
-                LinkCta::ConnectDrive => {
-                    (tr::gdrive::connect_to_share(), Some("icons/link.svg"), true)
-                }
-                LinkCta::Reupload => (
-                    tr::editor::export::cta::reupload(),
-                    Some("icons/link.svg"),
-                    true,
-                ),
-                LinkCta::CreateLink => (
-                    tr::editor::export::cta::create_link(),
-                    Some("icons/link.svg"),
-                    true,
-                ),
-            },
-        };
+        let (label, icon, primary) = cta_content(
+            ui.destination,
+            ui.format,
+            crate::gdrive::share_provider(),
+            link_cta(route, sign_in_pending, has_link),
+        );
         let busy =
             ui.phase.is_busy() || (ui.format == ExportFormatKind::Tracks && ui.tracks.is_empty());
         let (bg, hover_bg, text) = if primary {
@@ -3193,13 +3195,11 @@ impl EditorWindow {
                 ExportDestination::ALL
                     .iter()
                     .map(|dest| {
-                        let label = if *dest == ExportDestination::Link
-                            && self.current_sharing().is_some()
-                        {
-                            tr::editor::export::reupload()
-                        } else {
-                            dest.label()
-                        };
+                        let label = destination_label(
+                            *dest,
+                            crate::gdrive::share_provider(),
+                            self.current_sharing().is_some(),
+                        );
                         let mut option = ui::SegmentOption::new(label, ui.destination == *dest)
                             .disabled(
                                 (*dest == ExportDestination::Link && link_disabled)
@@ -3253,6 +3253,21 @@ impl EditorWindow {
                     }),
             )
         })
+        .when_some(
+            cleanup_hint(
+                crate::gdrive::share_provider(),
+                ui.destination,
+                cleanup::trash_after_save(),
+            ),
+            |field, hint| {
+                field.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(Hsla::from(editor.text_3))
+                        .child(hint),
+                )
+            },
+        )
         .when(
             ui.destination == ExportDestination::Link && self.current_sharing().is_some(),
             |field| {
@@ -4104,11 +4119,8 @@ impl EditorWindow {
             ExportPhase::Done if ui.destination == ExportDestination::Clipboard => {
                 tr::editor::export::phase::copied()
             }
-            ExportPhase::Done if ui.destination == ExportDestination::Link && ui.reuploading => {
-                tr::editor::export::phase::reupload_complete()
-            }
             ExportPhase::Done if ui.destination == ExportDestination::Link => {
-                tr::editor::export::phase::upload_complete()
+                link_done_title(crate::gdrive::share_provider(), ui.reuploading)
             }
             ExportPhase::Done if ui.format == ExportFormatKind::Tracks => {
                 tr::editor::export::tracks::exported()
@@ -4177,8 +4189,22 @@ impl EditorWindow {
                                         tr::editor::export::done::uploaded()
                                     }),
                             )
+                            .when_some(ui.share_private_note.clone(), |this, note| {
+                                this.child(
+                                    div()
+                                        .max_w(px(360.))
+                                        .text_size(px(12.))
+                                        .text_color(Hsla::from(editor.text_2))
+                                        .text_center()
+                                        .child(note),
+                                )
+                            })
                             .when_some(
-                                ui.share_private_note.clone(),
+                                done_cleanup_note(
+                                    ui.done_cleanup.as_ref(),
+                                    crate::gdrive::share_provider(),
+                                    cleanup::trash_after_save(),
+                                ),
                                 |this, note| {
                                     this.child(
                                         div()
@@ -4550,6 +4576,258 @@ fn link_cta(route: LinkRoute, sign_in_pending: bool, has_link: bool) -> LinkCta 
         LinkRoute::Cap | LinkRoute::Drive if has_link => LinkCta::Reupload,
         LinkRoute::Cap | LinkRoute::Drive => LinkCta::CreateLink,
     }
+}
+
+impl EditorWindow {
+    fn render_fingerprint(&mut self, cx: &mut Context<Self>) -> Option<EditFingerprint> {
+        let flush = self.flush_pending_saves(cx);
+        let disk = RecordingMeta::load_for_project(&self.project_path)
+            .map_err(|error| error.to_string())
+            .and_then(|meta| {
+                serde_json::to_value(meta.project_config()).map_err(|error| error.to_string())
+            });
+        let memory = serde_json::to_value(&self.project).map_err(|error| error.to_string());
+        render_fingerprint_for(
+            flush,
+            disk,
+            memory,
+            cleanup::edit_fingerprint(&self.project_path),
+        )
+    }
+}
+
+struct CleanupCheck {
+    project_dir: PathBuf,
+    file: PathBuf,
+    share: crate::gdrive::DriveShare,
+    cancel: Arc<AtomicBool>,
+}
+
+async fn check_and_arm(
+    this: &gpui::WeakEntity<EditorWindow>,
+    cx: &mut gpui::AsyncWindowContext,
+    check: CleanupCheck,
+) {
+    let CleanupCheck {
+        project_dir,
+        file,
+        share,
+        cancel,
+    } = check;
+    let (dir, checked_file, checked_share) = (project_dir.clone(), file.clone(), share.clone());
+    let checked = gpui_tokio::Tokio::spawn(cx, async move {
+        cleanup::check_saved(
+            &dir,
+            &checked_file,
+            &checked_share,
+            &cleanup::CleanupEnv::live(),
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "Save to Drive check task failed");
+        Err(Kept::Cancelled)
+    });
+    let _ = this.update(cx, |this, cx| {
+        let settled = this.export.as_mut().is_some_and(|ui| {
+            ui.settle_cleanup_check(&cancel, checked, |fingerprint| {
+                cleanup::arm(&project_dir, share, file, fingerprint)
+            })
+        });
+        if settled {
+            cx.notify();
+        }
+    });
+}
+
+impl EditorWindow {
+    pub(crate) fn end_cleanup_check(&mut self) {
+        if let Some(ui) = self.export.as_mut() {
+            ui.end_cleanup_check();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DoneCleanup {
+    Checking,
+    Armed,
+    Disarmed,
+    Kept(String),
+}
+
+impl ExportUi {
+    fn begin_run(&mut self, project_path: &Path) -> Arc<AtomicBool> {
+        cleanup::disarm(project_path);
+        self.done_cleanup = match self.done_cleanup.take() {
+            Some(DoneCleanup::Armed) => Some(DoneCleanup::Disarmed),
+            Some(DoneCleanup::Checking) => None,
+            other => other,
+        };
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancel.clone()
+    }
+
+    fn end_cleanup_check(&mut self) {
+        if self.done_cleanup == Some(DoneCleanup::Checking) {
+            self.done_cleanup = None;
+        }
+    }
+
+    fn settle_cleanup_check(
+        &mut self,
+        run: &Arc<AtomicBool>,
+        checked: Result<UploadProof, Kept>,
+        arm: impl FnOnce(EditFingerprint) -> Result<(), Kept>,
+    ) -> bool {
+        if !Arc::ptr_eq(&self.cancel, run) || self.done_cleanup != Some(DoneCleanup::Checking) {
+            return false;
+        }
+        let outcome = checked.and_then(|proof| match self.render_fingerprint.clone() {
+            Some(fingerprint) => arm(fingerprint).map(|()| proof),
+            None => Err(Kept::EditedAfterSave),
+        });
+        self.done_cleanup = done_cleanup_after(&outcome);
+        true
+    }
+}
+
+fn done_cleanup_after(result: &Result<UploadProof, Kept>) -> Option<DoneCleanup> {
+    match result {
+        Ok(_) => Some(DoneCleanup::Armed),
+        Err(kept) => {
+            Some(cleanup::kept_message(kept).map_or(DoneCleanup::Disarmed, DoneCleanup::Kept))
+        }
+    }
+}
+
+fn done_cleanup_note(
+    state: Option<&DoneCleanup>,
+    provider: ShareProvider,
+    setting: bool,
+) -> Option<String> {
+    if provider != ShareProvider::GoogleDrive {
+        return None;
+    }
+    Some(match state? {
+        DoneCleanup::Checking if setting => checking_note(),
+        DoneCleanup::Armed if setting => tr::gdrive::checked_trash_on_close().to_string(),
+        DoneCleanup::Kept(note) => note.clone(),
+        DoneCleanup::Checking | DoneCleanup::Armed | DoneCleanup::Disarmed => {
+            tr::gdrive::kept_locally().to_string()
+        }
+    })
+}
+
+fn finish_local_save(project_path: &Path, ui: Option<&mut ExportUi>, saved_to: PathBuf) {
+    cleanup::note_local_save(project_path, &saved_to);
+    if let Some(ui) = ui {
+        ui.phase = ExportPhase::Done;
+        ui.output_path = Some(saved_to);
+    }
+}
+
+fn destination_label(
+    destination: ExportDestination,
+    provider: ShareProvider,
+    has_link: bool,
+) -> &'static str {
+    match (destination, provider) {
+        (ExportDestination::File, ShareProvider::GoogleDrive) => tr::gdrive::save_locally(),
+        (ExportDestination::Link, ShareProvider::GoogleDrive) => tr::gdrive::save_to_drive(),
+        (ExportDestination::Link, ShareProvider::Cap) if has_link => tr::editor::export::reupload(),
+        (destination, _) => destination.label(),
+    }
+}
+
+fn cta_content(
+    destination: ExportDestination,
+    format: ExportFormatKind,
+    provider: ShareProvider,
+    cta: LinkCta,
+) -> (&'static str, Option<&'static str>, bool) {
+    let drive = provider == ShareProvider::GoogleDrive;
+    match destination {
+        ExportDestination::File if format == ExportFormatKind::Tracks => (
+            tr::editor::export::tracks::cta(),
+            Some("icons/folder.svg"),
+            true,
+        ),
+        ExportDestination::File if format == ExportFormatKind::Audio => (
+            tr::editor::export::audio::cta(),
+            Some("icons/music.svg"),
+            true,
+        ),
+        ExportDestination::File if drive => {
+            (tr::gdrive::save_locally(), Some("icons/folder.svg"), true)
+        }
+        ExportDestination::File => (
+            tr::editor::export::cta::file(),
+            Some("icons/folder.svg"),
+            true,
+        ),
+        ExportDestination::Clipboard => (
+            tr::editor::export::cta::clipboard(),
+            Some("icons/copy.svg"),
+            true,
+        ),
+        ExportDestination::Link => match cta {
+            LinkCta::CancelSignIn => (tr::editor::export::cta::cancel_sign_in(), None, false),
+            LinkCta::SignIn => (
+                tr::editor::export::cta::sign_in(),
+                Some("icons/link.svg"),
+                true,
+            ),
+            LinkCta::ConnectDrive => (tr::gdrive::connect_to_share(), Some("icons/link.svg"), true),
+            LinkCta::Reupload | LinkCta::CreateLink if drive => {
+                (tr::gdrive::save_to_drive(), Some("icons/link.svg"), true)
+            }
+            LinkCta::Reupload => (
+                tr::editor::export::cta::reupload(),
+                Some("icons/link.svg"),
+                true,
+            ),
+            LinkCta::CreateLink => (
+                tr::editor::export::cta::create_link(),
+                Some("icons/link.svg"),
+                true,
+            ),
+        },
+    }
+}
+
+fn cleanup_hint(
+    provider: ShareProvider,
+    destination: ExportDestination,
+    setting: bool,
+) -> Option<&'static str> {
+    (provider == ShareProvider::GoogleDrive && setting && destination == ExportDestination::Link)
+        .then(tr::gdrive::trash_hint)
+}
+
+fn checking_note() -> String {
+    tr::gdrive::checking().to_string()
+}
+
+fn link_done_title(provider: ShareProvider, reuploading: bool) -> &'static str {
+    match provider {
+        ShareProvider::GoogleDrive => tr::gdrive::saved_to_drive(),
+        ShareProvider::Cap if reuploading => tr::editor::export::phase::reupload_complete(),
+        ShareProvider::Cap => tr::editor::export::phase::upload_complete(),
+    }
+}
+
+fn render_fingerprint_for(
+    flush: Result<(), String>,
+    disk: Result<serde_json::Value, String>,
+    memory: Result<serde_json::Value, String>,
+    fingerprint: Result<EditFingerprint, String>,
+) -> Option<EditFingerprint> {
+    flush.ok()?;
+    let (disk, memory) = (disk.ok()?, memory.ok()?);
+    (disk == memory).then_some(())?;
+    fingerprint.ok()
 }
 
 fn needs_cap_upgrade(route: LinkRoute, upgraded: bool, duration: f64) -> bool {
@@ -5736,5 +6014,600 @@ mod tests {
         ui.complete_drive_share(share(LinkVisibility::Public), |_| {});
         assert_eq!(ui.phase, ExportPhase::Done);
         assert_eq!(ui.share_private_note, None);
+    }
+
+    #[test]
+    fn the_trash_hint_shows_only_for_drive_with_the_setting_on_and_link_chosen() {
+        use super::cleanup_hint;
+        use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+        use crate::i18n::tr;
+
+        assert_eq!(
+            cleanup_hint(GoogleDrive, ExportDestination::Link, true),
+            Some(tr::gdrive::trash_hint())
+        );
+        assert_eq!(
+            cleanup_hint(GoogleDrive, ExportDestination::Link, false),
+            None
+        );
+        assert_eq!(
+            cleanup_hint(GoogleDrive, ExportDestination::File, true),
+            None
+        );
+        assert_eq!(
+            cleanup_hint(GoogleDrive, ExportDestination::Clipboard, true),
+            None
+        );
+        assert_eq!(cleanup_hint(Cap, ExportDestination::Link, true), None);
+        assert_eq!(cleanup_hint(Cap, ExportDestination::File, false), None);
+    }
+
+    #[test]
+    fn the_done_note_says_what_the_check_found() {
+        use super::{done_cleanup_after, done_cleanup_note};
+        use crate::gdrive::ShareProvider::GoogleDrive;
+        use crate::gdrive::cleanup::{Kept, kept_message};
+        use crate::i18n::tr;
+        use cap_gdrive::verify::{LocalFingerprint, UploadProof, VerifyError};
+        let cleanup_note = |result: &Result<UploadProof, Kept>| {
+            done_cleanup_note(done_cleanup_after(result).as_ref(), GoogleDrive, true)
+        };
+
+        let proof = UploadProof {
+            file_id: "f1".into(),
+            source: "output/result.mp4".into(),
+            local: LocalFingerprint {
+                size: 3,
+                modified_ms: 1,
+                md5_hex: "900150983cd24fb0d6963f7d28e17f72".into(),
+            },
+        };
+        assert_eq!(
+            cleanup_note(&Ok(proof)).as_deref(),
+            Some(tr::gdrive::checked_trash_on_close())
+        );
+        assert_eq!(
+            cleanup_note(&Err(Kept::EditedAfterSave)).as_deref(),
+            Some(tr::gdrive::kept_edited())
+        );
+        let missing = Kept::NotVerified(VerifyError::ChecksumMissing);
+        assert_eq!(cleanup_note(&Err(missing.clone())), kept_message(&missing));
+        assert_eq!(
+            cleanup_note(&Err(Kept::Private)).as_deref(),
+            Some(tr::gdrive::kept_private())
+        );
+        for silent in [
+            Kept::Cancelled,
+            Kept::NotVerified(VerifyError::Cancelled),
+            Kept::NotVerified(VerifyError::Drive(crate::gdrive::DriveError::Cancelled)),
+        ] {
+            assert_eq!(
+                done_cleanup_after(&Err(silent.clone())),
+                Some(super::DoneCleanup::Disarmed),
+                "{silent:?}"
+            );
+            assert_eq!(
+                cleanup_note(&Err(silent)).as_deref(),
+                Some(tr::gdrive::kept_locally())
+            );
+        }
+        assert_eq!(super::checking_note(), tr::gdrive::checking());
+    }
+
+    #[test]
+    fn a_drive_save_is_titled_saved_to_google_drive_and_cap_keeps_its_titles() {
+        use super::link_done_title;
+        use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+        use crate::i18n::tr;
+
+        assert_eq!(
+            link_done_title(GoogleDrive, false),
+            tr::gdrive::saved_to_drive()
+        );
+        assert_eq!(
+            link_done_title(GoogleDrive, true),
+            tr::gdrive::saved_to_drive()
+        );
+        assert_eq!(
+            link_done_title(Cap, false),
+            tr::editor::export::phase::upload_complete()
+        );
+        assert_eq!(
+            link_done_title(Cap, true),
+            tr::editor::export::phase::reupload_complete()
+        );
+    }
+
+    fn drive_share() -> crate::gdrive::DriveShare {
+        crate::gdrive::DriveShare {
+            file_id: "f1".into(),
+            web_view_link: "https://drive.google.com/file/d/f1/view".into(),
+            folder_id: "folder".into(),
+            visibility: crate::gdrive::LinkVisibility::Public,
+            reused: false,
+        }
+    }
+
+    fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let start = source
+            .find(&format!(" fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    }\n")
+            .unwrap_or_else(|| panic!("end of fn {name} not found"));
+        &rest[..end]
+    }
+
+    #[test]
+    fn a_save_inside_the_recording_is_remembered_and_one_outside_is_not() {
+        use super::finish_local_save;
+        use crate::gdrive::cleanup;
+
+        let library = tempfile::tempdir().unwrap();
+        let project = library.path().join("inside.cap");
+        std::fs::create_dir_all(project.join("output")).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let fingerprint = cleanup::edit_fingerprint(&project).unwrap();
+        let arm = || {
+            cleanup::arm(
+                &project,
+                drive_share(),
+                project.join("output/result.mp4"),
+                fingerprint.clone(),
+            )
+        };
+
+        cleanup::forget_session(&project);
+        let mut ui = clipboard_export();
+        let outside = elsewhere.path().join("copy.mp4");
+        finish_local_save(&project, Some(&mut ui), outside.clone());
+        assert_eq!(ui.phase, ExportPhase::Done);
+        assert_eq!(ui.output_path, Some(outside));
+        assert_eq!(arm(), Ok(()));
+        cleanup::disarm(&project);
+
+        finish_local_save(&project, None, project.join("output").join("copy.mp4"));
+        assert_eq!(arm(), Err(cleanup::Kept::CopySavedInside));
+        cleanup::forget_session(&project);
+
+        let mut ui = clipboard_export();
+        finish_local_save(&project, Some(&mut ui), project.join("copy.mp4"));
+        assert_eq!(ui.phase, ExportPhase::Done);
+        assert_eq!(arm(), Err(cleanup::Kept::CopySavedInside));
+        cleanup::forget_session(&project);
+        assert_eq!(arm(), Ok(()));
+        cleanup::forget_session(&project);
+    }
+
+    #[test]
+    fn every_local_save_completion_records_where_the_copy_went() {
+        let source = include_str!("editor_export.rs");
+        for name in ["start_export", "start_tracks_export", "start_audio_export"] {
+            let body = function_body(source, name);
+            assert!(
+                body.contains("finish_local_save(&this.project_path"),
+                "{name} must record its saved copy"
+            );
+            assert!(!body.contains("ui.phase = ExportPhase::Done;"), "{name}");
+        }
+
+        let render = function_body(source, "start_export");
+        assert!(
+            render.contains("finish_local_save(&this.project_path, this.export.as_mut(), path)"),
+            "a render records its copy whether or not the export screen is still open"
+        );
+        for name in ["start_tracks_export", "start_audio_export"] {
+            let body = function_body(source, name);
+            let steps = [
+                "export.await",
+                "let Some(ui) = this.export.as_mut() else {",
+                "finish_local_save(&this.project_path, None,",
+                "Ok(Ok(",
+                "finish_local_save(&this.project_path, Some(ui),",
+            ];
+            let mut from = 0;
+            for step in steps {
+                let at = body[from..]
+                    .find(step)
+                    .unwrap_or_else(|| panic!("{name}: `{step}` missing or out of order"));
+                from += at + step.len();
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_is_fingerprinted_only_when_the_disk_holds_what_is_rendered() {
+        use super::render_fingerprint_for;
+        use crate::gdrive::cleanup::EditFingerprint;
+
+        let fingerprint = EditFingerprint {
+            config_md5: Some("a".into()),
+            captions_md5: None,
+        };
+        let config = serde_json::json!({ "timeline": { "segments": [1, 2] } });
+        let edited = serde_json::json!({ "timeline": { "segments": [1] } });
+
+        assert_eq!(
+            render_fingerprint_for(
+                Ok(()),
+                Ok(config.clone()),
+                Ok(config.clone()),
+                Ok(fingerprint.clone())
+            ),
+            Some(fingerprint.clone())
+        );
+        assert_eq!(
+            render_fingerprint_for(
+                Err("save failed".into()),
+                Ok(config.clone()),
+                Ok(config.clone()),
+                Ok(fingerprint.clone())
+            ),
+            None
+        );
+        assert_eq!(
+            render_fingerprint_for(
+                Ok(()),
+                Ok(config.clone()),
+                Ok(edited),
+                Ok(fingerprint.clone())
+            ),
+            None
+        );
+        assert_eq!(
+            render_fingerprint_for(
+                Ok(()),
+                Err("unreadable".into()),
+                Ok(config.clone()),
+                Ok(fingerprint.clone())
+            ),
+            None
+        );
+        assert_eq!(
+            render_fingerprint_for(Ok(()), Err("a".into()), Err("a".into()), Ok(fingerprint)),
+            None
+        );
+        assert_eq!(
+            render_fingerprint_for(Ok(()), Ok(config.clone()), Ok(config), Err("busy".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn starting_a_run_disarms_the_move_and_the_done_note_stops_promising_it() {
+        use super::DoneCleanup;
+        use crate::gdrive::cleanup;
+
+        let library = tempfile::tempdir().unwrap();
+        let project = library.path().join("armed.cap");
+        std::fs::create_dir_all(&project).unwrap();
+        cleanup::forget_session(&project);
+        for (before, after) in [
+            (Some(DoneCleanup::Armed), Some(DoneCleanup::Disarmed)),
+            (Some(DoneCleanup::Checking), None),
+            (None, None),
+            (
+                Some(DoneCleanup::Kept("kept".into())),
+                Some(DoneCleanup::Kept("kept".into())),
+            ),
+        ] {
+            cleanup::arm(
+                &project,
+                drive_share(),
+                project.join("output/result.mp4"),
+                cleanup::edit_fingerprint(&project).unwrap(),
+            )
+            .unwrap();
+            let mut ui = clipboard_export();
+            ui.done_cleanup = before;
+            let old = ui.cancel.clone();
+            old.store(true, Ordering::Relaxed);
+            let run = ui.begin_run(&project);
+            assert!(!cleanup::is_armed(&project));
+            assert!(Arc::ptr_eq(&run, &ui.cancel));
+            assert!(!Arc::ptr_eq(&run, &old));
+            assert!(!run.load(Ordering::Relaxed));
+            assert_eq!(ui.done_cleanup, after);
+        }
+        cleanup::forget_session(&project);
+    }
+
+    #[test]
+    fn every_export_start_disarms_before_it_changes_the_screen() {
+        let source = include_str!("editor_export.rs");
+        for name in [
+            "start_export",
+            "start_tracks_export",
+            "start_audio_export",
+            "start_link_export",
+            "retry_clipboard_copy",
+        ] {
+            let body = function_body(source, name);
+            let disarm = body
+                .find("ui.begin_run(&self.project_path)")
+                .unwrap_or_else(|| panic!("{name} must disarm a pending move when it starts"));
+            let before = &body[..disarm];
+            for change in [
+                "ui.phase =",
+                "ui.error =",
+                "ui.done_cleanup =",
+                "ui.cancel =",
+                "copy_completed_export(",
+                "export_task =",
+                "cx.notify()",
+            ] {
+                assert!(
+                    !before.contains(change),
+                    "{name} changes `{change}` before the disarm, so a check still running could arm under it"
+                );
+            }
+            assert!(
+                !body.contains("ui.cancel = Arc::new"),
+                "{name} must not mint a run flag that skips the disarm"
+            );
+        }
+    }
+
+    #[test]
+    fn the_done_note_follows_the_setting_and_the_provider_when_drawn() {
+        use super::{DoneCleanup, done_cleanup_note};
+        use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+        use crate::i18n::tr;
+
+        let note = |state: Option<DoneCleanup>, provider, setting| {
+            done_cleanup_note(state.as_ref(), provider, setting)
+        };
+        let checked = Some(tr::gdrive::checked_trash_on_close().to_string());
+        let stays = Some(tr::gdrive::kept_locally().to_string());
+        let checking = Some(tr::gdrive::checking().to_string());
+
+        assert_eq!(note(Some(DoneCleanup::Armed), GoogleDrive, true), checked);
+        assert_eq!(note(Some(DoneCleanup::Armed), GoogleDrive, false), stays);
+        assert_eq!(note(Some(DoneCleanup::Disarmed), GoogleDrive, true), stays);
+        assert_eq!(
+            note(Some(DoneCleanup::Checking), GoogleDrive, true),
+            checking
+        );
+        assert_eq!(note(Some(DoneCleanup::Checking), GoogleDrive, false), stays);
+        assert_eq!(
+            note(Some(DoneCleanup::Kept("kept".into())), GoogleDrive, false),
+            Some("kept".into())
+        );
+        assert_eq!(note(None, GoogleDrive, true), None);
+        for state in [
+            Some(DoneCleanup::Armed),
+            Some(DoneCleanup::Disarmed),
+            Some(DoneCleanup::Checking),
+            Some(DoneCleanup::Kept("kept".into())),
+            None,
+        ] {
+            assert_eq!(note(state.clone(), Cap, true), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_settles_only_for_its_own_run_and_arms_with_the_render_start_fingerprint() {
+        use super::DoneCleanup;
+        use crate::gdrive::cleanup::{EditFingerprint, Kept};
+        use cap_gdrive::verify::{LocalFingerprint, UploadProof};
+
+        let proof = || UploadProof {
+            file_id: "f1".into(),
+            source: "output/result.mp4".into(),
+            local: LocalFingerprint {
+                size: 1,
+                modified_ms: 1,
+                md5_hex: "a".into(),
+            },
+        };
+        let rendered = EditFingerprint {
+            config_md5: Some("at render start".into()),
+            captions_md5: None,
+        };
+        let checking = |fingerprint: Option<EditFingerprint>| {
+            let mut ui = clipboard_export();
+            ui.render_fingerprint = fingerprint;
+            ui.done_cleanup = Some(DoneCleanup::Checking);
+            ui
+        };
+
+        let mut ui = checking(Some(rendered.clone()));
+        let stale = ui.cancel.clone();
+        ui.cancel = Arc::new(AtomicBool::new(false));
+        let mut armed = false;
+        assert!(!ui.settle_cleanup_check(&stale, Ok(proof()), |_| {
+            armed = true;
+            Ok(())
+        }));
+        assert!(!armed);
+        assert_eq!(ui.done_cleanup, Some(DoneCleanup::Checking));
+
+        let mut ui = checking(Some(rendered.clone()));
+        let run = ui.cancel.clone();
+        let mut armed_with = None;
+        assert!(ui.settle_cleanup_check(&run, Ok(proof()), |fingerprint| {
+            armed_with = Some(fingerprint);
+            Ok(())
+        }));
+        assert_eq!(armed_with, Some(rendered.clone()));
+        assert_eq!(ui.done_cleanup, Some(DoneCleanup::Armed));
+
+        let mut ui = checking(None);
+        let run = ui.cancel.clone();
+        let mut armed = false;
+        assert!(ui.settle_cleanup_check(&run, Ok(proof()), |_| {
+            armed = true;
+            Ok(())
+        }));
+        assert!(!armed);
+        assert_eq!(
+            ui.done_cleanup,
+            crate::gdrive::cleanup::kept_message(&Kept::EditedAfterSave).map(DoneCleanup::Kept)
+        );
+
+        let mut ui = checking(Some(rendered.clone()));
+        let run = ui.cancel.clone();
+        assert!(ui.settle_cleanup_check(&run, Ok(proof()), |_| Err(Kept::CopySavedInside)));
+        assert_eq!(
+            ui.done_cleanup,
+            crate::gdrive::cleanup::kept_message(&Kept::CopySavedInside).map(DoneCleanup::Kept)
+        );
+
+        let mut ui = checking(Some(rendered));
+        let run = ui.cancel.clone();
+        assert!(ui.settle_cleanup_check(&run, Err(Kept::Cancelled), |_| Ok(())));
+        assert_eq!(ui.done_cleanup, Some(DoneCleanup::Disarmed));
+    }
+
+    #[test]
+    fn closing_while_the_check_runs_leaves_nothing_to_arm_and_says_nothing() {
+        use super::DoneCleanup;
+        use crate::gdrive::cleanup::EditFingerprint;
+        use cap_gdrive::verify::{LocalFingerprint, UploadProof};
+
+        let mut ui = clipboard_export();
+        ui.render_fingerprint = Some(EditFingerprint {
+            config_md5: None,
+            captions_md5: None,
+        });
+        ui.done_cleanup = Some(DoneCleanup::Checking);
+        let run = ui.cancel.clone();
+        ui.end_cleanup_check();
+        assert_eq!(ui.done_cleanup, None);
+        let mut armed = false;
+        let proof = UploadProof {
+            file_id: "f1".into(),
+            source: "output/result.mp4".into(),
+            local: LocalFingerprint {
+                size: 1,
+                modified_ms: 1,
+                md5_hex: "a".into(),
+            },
+        };
+        assert!(!ui.settle_cleanup_check(&run, Ok(proof), |_| {
+            armed = true;
+            Ok(())
+        }));
+        assert!(!armed);
+        assert_eq!(ui.done_cleanup, None);
+
+        let mut ui = clipboard_export();
+        ui.done_cleanup = Some(DoneCleanup::Armed);
+        ui.end_cleanup_check();
+        assert_eq!(ui.done_cleanup, Some(DoneCleanup::Armed));
+    }
+
+    #[test]
+    fn drive_relabels_the_destination_and_its_button_and_cap_keeps_todays_words() {
+        use super::{LinkCta, cta_content, destination_label};
+        use crate::gdrive::ShareProvider::{Cap, GoogleDrive};
+        use crate::i18n::tr;
+        use ExportDestination::{Clipboard, File, Link};
+        use ExportFormatKind::{Audio, Mp4, Tracks};
+
+        assert_eq!(
+            destination_label(File, Cap, false),
+            tr::editor::export::destination::file()
+        );
+        assert_eq!(
+            destination_label(Clipboard, Cap, true),
+            tr::editor::export::destination::clipboard()
+        );
+        assert_eq!(
+            destination_label(Link, Cap, false),
+            tr::editor::export::destination::link()
+        );
+        assert_eq!(
+            destination_label(Link, Cap, true),
+            tr::editor::export::reupload()
+        );
+        assert_eq!(
+            destination_label(File, GoogleDrive, true),
+            tr::gdrive::save_locally()
+        );
+        assert_eq!(
+            destination_label(Clipboard, GoogleDrive, false),
+            tr::editor::export::destination::clipboard()
+        );
+        assert_eq!(
+            destination_label(Link, GoogleDrive, false),
+            tr::gdrive::save_to_drive()
+        );
+        assert_eq!(
+            destination_label(Link, GoogleDrive, true),
+            tr::gdrive::save_to_drive()
+        );
+
+        let folder = Some("icons/folder.svg");
+        let link = Some("icons/link.svg");
+        let copy = Some("icons/copy.svg");
+        let cap_file = (tr::editor::export::cta::file(), folder, true);
+        assert_eq!(cta_content(File, Mp4, Cap, LinkCta::CreateLink), cap_file);
+        assert_eq!(
+            cta_content(Clipboard, Mp4, Cap, LinkCta::CreateLink),
+            (tr::editor::export::cta::clipboard(), copy, true)
+        );
+        assert_eq!(
+            cta_content(File, Tracks, Cap, LinkCta::CreateLink),
+            (tr::editor::export::tracks::cta(), folder, true)
+        );
+        assert_eq!(
+            cta_content(File, Audio, Cap, LinkCta::CreateLink),
+            (
+                tr::editor::export::audio::cta(),
+                Some("icons/music.svg"),
+                true
+            )
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, Cap, LinkCta::CreateLink),
+            (tr::editor::export::cta::create_link(), link, true)
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, Cap, LinkCta::Reupload),
+            (tr::editor::export::cta::reupload(), link, true)
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, Cap, LinkCta::SignIn),
+            (tr::editor::export::cta::sign_in(), link, true)
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, Cap, LinkCta::CancelSignIn),
+            (tr::editor::export::cta::cancel_sign_in(), None, false)
+        );
+
+        assert_eq!(
+            cta_content(File, Mp4, GoogleDrive, LinkCta::CreateLink),
+            (tr::gdrive::save_locally(), folder, true)
+        );
+        assert_eq!(
+            cta_content(File, Tracks, GoogleDrive, LinkCta::CreateLink),
+            (tr::editor::export::tracks::cta(), folder, true)
+        );
+        assert_eq!(
+            cta_content(File, Audio, GoogleDrive, LinkCta::CreateLink),
+            (
+                tr::editor::export::audio::cta(),
+                Some("icons/music.svg"),
+                true
+            )
+        );
+        assert_eq!(
+            cta_content(Clipboard, Mp4, GoogleDrive, LinkCta::CreateLink),
+            (tr::editor::export::cta::clipboard(), copy, true)
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, GoogleDrive, LinkCta::CreateLink),
+            (tr::gdrive::save_to_drive(), link, true)
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, GoogleDrive, LinkCta::Reupload),
+            (tr::gdrive::save_to_drive(), link, true)
+        );
+        assert_eq!(
+            cta_content(Link, Mp4, GoogleDrive, LinkCta::ConnectDrive),
+            (tr::gdrive::connect_to_share(), link, true)
+        );
     }
 }
